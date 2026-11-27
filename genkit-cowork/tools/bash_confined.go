@@ -1,0 +1,176 @@
+// Copyright 2026 Kevin Lopes
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+package tools
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/ewhauser/gbash"
+	"github.com/ewhauser/gbash/commands"
+	gbfs "github.com/ewhauser/gbash/fs"
+)
+
+const confinedBashMount = "/workspace"
+
+type confinedBashOperator struct {
+	root  string
+	shell *gbash.Runtime
+}
+
+// NewConfinedBashOperator grants a Bash operator read and write access to a
+// disk directory on Linux or macOS. Use it with WithCustomBashOperator and
+// pass the workspace directory, or a subdirectory, to NewBashTool.
+//
+// Scripts see the grant at /workspace. Each call starts a fresh shell with
+// virtual environment defaults and any explicit overrides. The operator
+// executes only shell builtins and selected Go commands, with no network
+// client or host process execution. It runs in process in trusted applications.
+func NewConfinedBashOperator(workspace string) (BashOperator, error) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		return nil, fmt.Errorf("confined bash is not supported on %s", runtime.GOOS)
+	}
+	if workspace == "" {
+		return nil, fmt.Errorf("confined bash workspace is required")
+	}
+	root, err := filepath.Abs(workspace)
+	if err != nil {
+		return nil, fmt.Errorf("resolve confined bash workspace: %w", err)
+	}
+	info, err := os.Stat(root)
+	if err != nil {
+		return nil, fmt.Errorf("open confined bash workspace: %w", err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("confined bash workspace must be a directory")
+	}
+
+	// Use an allowlist. The upstream default includes commands like help,
+	// whose conformance mode consults a host environment variable.
+	defaults := gbash.DefaultRegistry()
+	registry := commands.NewRegistry()
+	for _, name := range strings.Fields("bash cat cp env find grep head ls mkdir mv printenv pwd rm sed sort tail touch tr uniq wc") {
+		cmd, ok := defaults.Lookup(name)
+		if !ok {
+			return nil, fmt.Errorf("confined bash command %q is unavailable", name)
+		}
+		if err := registry.Register(cmd); err != nil {
+			return nil, fmt.Errorf("register confined bash command %q: %w", name, err)
+		}
+	}
+
+	// Keep the interpreter's own files (for example, /bin and /tmp) in memory
+	// so a new session does not populate the disk workspace with them.
+	// The final separator keeps gbash's root normalization from trimming
+	// trailing whitespace from a legitimate directory name.
+	disk := gbfs.ReadWrite(gbfs.ReadWriteOptions{Root: root + string(filepath.Separator)})
+	shell, err := gbash.New(
+		gbash.WithRegistry(registry),
+		gbash.WithFileSystem(gbash.MountableFileSystem(gbash.MountableFileSystemOptions{
+			WorkingDir: confinedBashMount,
+			Mounts: []gbfs.MountConfig{{
+				MountPoint: confinedBashMount,
+				Factory:    disk,
+			}},
+		})),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("initialize confined bash: %w", err)
+	}
+	return &confinedBashOperator{root: root, shell: shell}, nil
+}
+
+// Exec runs a script within the workspace. cwd uses host path syntax, as it
+// does in BashOperator. An empty cwd starts at the workspace root.
+func (o *confinedBashOperator) Exec(ctx context.Context, cmd, cwd string, timeout *int, opts ...ExecOption) (string, int, error) {
+	if err := ctx.Err(); err != nil {
+		return "", -1, err
+	}
+	if cwd == "" {
+		cwd = o.root
+	}
+	hostDir, err := filepath.Abs(cwd)
+	if err != nil {
+		return "", -1, fmt.Errorf("resolve confined bash working directory: %w", err)
+	}
+	rel, err := filepath.Rel(o.root, hostDir)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", -1, fmt.Errorf("bash working directory is outside the workspace")
+	}
+	workDir := path.Join(confinedBashMount, filepath.ToSlash(rel))
+
+	var duration time.Duration
+	if timeout != nil {
+		if *timeout <= 0 {
+			return "", -1, context.DeadlineExceeded
+		}
+		duration = time.Duration(min(int64(*timeout), math.MaxInt64/int64(time.Second))) * time.Second
+	}
+	options := execOptions{}
+	for _, opt := range opts {
+		opt(&options)
+	}
+	env := make(map[string]string, len(options.Env))
+	for _, entry := range options.Env {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok || key == "" {
+			return "", -1, fmt.Errorf("bash environment entries must be in NAME=value form")
+		}
+		env[key] = value
+	}
+
+	session, err := o.shell.NewSession(ctx)
+	if err != nil {
+		return "", -1, fmt.Errorf("open confined bash session: %w", err)
+	}
+	// gbash initializes the requested work directory if it is missing.
+	// Check it first so a hook can only select an existing directory.
+	info, err := session.FileSystem().Stat(ctx, workDir)
+	if err != nil {
+		return "", -1, fmt.Errorf("open bash working directory: %w", err)
+	}
+	if !info.IsDir() {
+		return "", -1, fmt.Errorf("bash working directory is not a directory: %s", workDir)
+	}
+	result, err := session.Exec(ctx, &gbash.ExecutionRequest{
+		Script:  cmd,
+		Env:     env,
+		WorkDir: workDir,
+		Timeout: duration,
+	})
+	if result == nil {
+		return "", -1, err
+	}
+	output := result.Stdout + result.Stderr
+	if result.StdoutTruncated || result.StderrTruncated {
+		output += "\n\n[Output incomplete: the interpreter capture limit was exceeded.]"
+	}
+	if result.TimedOut {
+		return output, result.ExitCode, context.DeadlineExceeded
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return output, result.ExitCode, ctxErr
+	}
+	return output, result.ExitCode, err
+}

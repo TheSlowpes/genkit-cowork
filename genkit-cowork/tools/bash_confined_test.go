@@ -1,0 +1,159 @@
+// Copyright 2026 Kevin Lopes
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build linux || darwin
+
+package tools
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/firebase/genkit/go/genkit"
+)
+
+func TestConfinedBashWorkflows(t *testing.T) {
+	workspace := filepath.Join(t.TempDir(), "workspace ")
+	if err := os.Mkdir(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "input.txt"), []byte("first\nsecond\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("COWORK_TEST_HOST_ENV", "host")
+	t.Setenv("GBASH_CONFORMANCE_BASH_VERSION_LINE", "host help override")
+
+	operator, err := NewConfinedBashOperator(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool := NewBashTool(genkit.Init(t.Context()), workspace,
+		WithCustomBashOperator(operator),
+		WithCommandPrefix("#!/bin/bash\nset -e\n"),
+	)
+	out := runBashTool(t, tool, `
+shopt -s expand_aliases
+alias print='printf "%s\n"'
+print "$(pwd)"
+sed -n '2p' /workspace/input.txt | head -c 3 > output.txt
+mkdir subdir
+cd subdir
+export SHELL_CALL_ONLY=first
+example_function() { :; }
+false
+echo unexpected
+`)
+	if out.ExitCode != 1 || !strings.HasPrefix(out.Content, "/workspace\n") || strings.Contains(out.Content, "unexpected") {
+		t.Fatalf("pipeline, alias and set -e output = %+v", out)
+	}
+	written, err := os.ReadFile(filepath.Join(workspace, "output.txt"))
+	if err != nil || string(written) != "sec" {
+		t.Fatalf("disk output = %q, %v; want sec", written, err)
+	}
+
+	out = runBashTool(t, tool, `
+test "$PWD" = /workspace
+test -z "${SHELL_CALL_ONLY+x}"
+test -z "${COWORK_TEST_HOST_ENV+x}"
+if declare -F example_function || alias print 2>/dev/null; then exit 1; fi
+for command in git curl wget; do
+    if command -v "$command"; then exit 1; fi
+done
+cat output.txt
+`)
+	if out.ExitCode != 0 || out.Content != "sec" {
+		t.Fatalf("fresh shell output = %+v, want persisted file and no state carried over", out)
+	}
+	out = runBashTool(t, tool, "help")
+	if out.ExitCode == 0 || strings.Contains(out.Content, "host help override") {
+		t.Fatalf("help output = %+v, want command unavailable and no host environment", out)
+	}
+}
+
+func TestConfinedBashSpawnHook(t *testing.T) {
+	t.Setenv("COWORK_TEST_HOST_ENV", "host")
+	workspace := t.TempDir()
+	subdir := filepath.Join(workspace, "subdir")
+	if err := os.Mkdir(subdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "reference.txt"), []byte("outside grant"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(workspace, "outside")); err != nil {
+		t.Fatal(err)
+	}
+
+	operator, err := NewConfinedBashOperator(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookCwd := subdir
+	tool := NewBashTool(genkit.Init(t.Context()), workspace,
+		WithCustomBashOperator(operator),
+		WithCommandPrefix("PREFIX=prefix"),
+		WithBeforeSpawnHook(func(in BashSpawnContext) BashSpawnContext {
+			if !strings.HasPrefix(in.Cmd, "PREFIX=prefix\n") || in.Cwd != workspace || len(in.Env) != 0 {
+				t.Errorf("spawn hook got command %q, cwd %q and %d environment entries", in.Cmd, in.Cwd, len(in.Env))
+			}
+			in.Cwd = hookCwd
+			in.Env = []string{"EXPLICIT=from=hook"}
+			in.Cmd += `; printf '%s' "$PREFIX"`
+			return in
+		}),
+	)
+	out := runBashTool(t, tool, `printf '%s\n' "$PWD/$EXPLICIT"; test -z "${COWORK_TEST_HOST_ENV+x}"`)
+	if out.ExitCode != 0 || out.Content != "/workspace/subdir/from=hook\nprefix" {
+		t.Fatalf("spawn hook output = %+v, want guest cwd, explicit environment and prefix", out)
+	}
+	out = runBashTool(t, tool, `if cat /workspace/outside/reference.txt; then exit 1; fi`)
+	if out.ExitCode != 0 || strings.Contains(out.Content, "outside grant") {
+		t.Fatalf("read through an out-of-workspace link = %+v, want access denied", out)
+	}
+	for _, deniedCwd := range []string{outside, filepath.Join(workspace, "outside"), filepath.Join(workspace, "missing")} {
+		hookCwd = deniedCwd
+		if _, err := tool.RunRaw(t.Context(), BashToolInput{Command: "touch created.txt"}); err == nil {
+			t.Errorf("spawn hook working directory %q was accepted", deniedCwd)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(workspace, "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stat missing hook directory: %v, want not exist", err)
+	}
+}
+
+func TestConfinedBashOutputAndCancellation(t *testing.T) {
+	workspace := t.TempDir()
+	operator, err := NewConfinedBashOperator(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool := NewBashTool(genkit.Init(t.Context()), workspace, WithCustomBashOperator(operator))
+	out := runBashTool(t, tool, `printf '%s\n' {1..2200}`)
+	if out.ExitCode != 0 || out.FullOutputPath != "" || !strings.Contains(out.Content, "Showing lines") {
+		t.Fatalf("large confined Bash output: exit=%d, path=%q, content length=%d", out.ExitCode, out.FullOutputPath, len(out.Content))
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, err := operator.Exec(ctx, "touch canceled.txt", workspace, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled command error = %v, want context.Canceled", err)
+	}
+}
