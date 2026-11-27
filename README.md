@@ -53,18 +53,31 @@ editTool  := tools.NewEditTool(g, "/working/dir")
 writeTool := tools.NewWriteTool(g, "/working/dir")
 ```
 
-#### Try confined Bash on Linux or macOS
+#### Share a workspace with find, read, and confined Bash
+
+Use `ReadOnlyTools` to grant `find` and `read` access to one directory.
+For individual registration, use `NewWorkspaceFindTool` or
+`NewWorkspaceReadTool`. Both accept paths relative to the workspace and
+absolute paths under its guest mount. The mount defaults to `/workspace`.
+`find` returns paths relative to its search directory and reports that
+directory as a guest absolute path.
 
 `NewBashTool` uses the host shell by default. To try the in-process Go
-interpreter, grant it a disk directory and register it explicitly:
+interpreter on Linux or macOS, register it separately with the same workspace:
 
 ```go
-workspace := "/working/dir"
-operator, err := tools.NewConfinedBashOperator(workspace)
+workspace, err := tools.NewWorkspace("/working/dir", tools.WithGuestPath("/project"))
 if err != nil {
     return err
 }
-bashTool := tools.NewBashTool(g, workspace,
+defer workspace.Close() // Close after the application has stopped using the tools.
+tools.ReadOnlyTools(g, workspace)
+
+operator, err := workspace.NewConfinedBashOperator()
+if err != nil {
+    return err
+}
+bashTool := tools.NewBashTool(g, "",
     tools.WithCustomBashOperator(operator),
     tools.WithCommandPrefix("#!/bin/bash\nset -e\n"),
     tools.WithBeforeSpawnHook(func(spawn tools.BashSpawnContext) tools.BashSpawnContext {
@@ -74,11 +87,17 @@ bashTool := tools.NewBashTool(g, workspace,
 )
 ```
 
-Scripts start at `/workspace` and changes there persist on disk.
-`NewConfinedBashOperator` holds the granted directory open for the lifetime of
-the operator. Renaming it or retargeting a host symlink used to configure it
-does not change the grant. Create a new operator to grant a different
-directory. The shell's working directory, variables, functions, and other
+If `bash` writes `printf 'hello\n' > notes.txt`, `find` sees `notes.txt`
+immediately and `read` can open it at either `notes.txt` or `/project/notes.txt`.
+A workspace holds the granted directory open. Renaming it or retargeting a host
+symlink used to configure it does not change the grant. Workspace tools reject
+host absolute paths outside the guest mount and paths with `..` components.
+Standalone `NewFindTool` and `NewReadTool` retain their host path behavior.
+
+For a Bash-only registration with the default guest mount, use
+`NewConfinedBashOperator(hostDir)` with `WithCustomBashOperator`. Scripts
+start at the guest mount and changes there persist on disk. The shell's
+working directory, variables, functions, and other
 virtual files are fresh on each call. A spawn hook can select an existing
 subdirectory using a host path under the original configured path. The
 interpreter supplies virtual environment defaults and applies the hook's
@@ -350,8 +369,8 @@ Each pillar can be adopted independently. Use the full framework or pick individ
 | Tool | Constructor | Description |
 |------|------------|-------------|
 | Bash | `NewBashTool(g, cwd, ...opts)` | Host shell by default, with optional confined Bash on Linux and macOS |
-| Find | `NewFindTool(g, cwd, ...opts)` | Glob-based file discovery with `**`, `.gitignore`, and truncation |
-| Read | `NewReadTool(g, cwd, ...opts)` | File/image reading with pagination, truncation, auto-resize |
+| Find | `NewFindTool(g, cwd, ...opts)` or `NewWorkspaceFindTool(g, workspace)` | Glob-based file discovery with `**`, `.gitignore`, and truncation |
+| Read | `NewReadTool(g, cwd, ...opts)` or `NewWorkspaceReadTool(g, workspace)` | File/image reading with pagination, truncation, auto-resize |
 | Edit | `NewEditTool(g, cwd, ...opts)` | Find-and-replace with exact/fuzzy matching, unified diff |
 | Write | `NewWriteTool(g, cwd, ...opts)` | File creation with auto-mkdir, operator interface |
 

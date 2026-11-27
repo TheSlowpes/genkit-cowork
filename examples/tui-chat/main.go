@@ -24,6 +24,10 @@
 // every agent reply is routed through the SendReply flow and printed to
 // stdout by the TUI handler.
 //
+// Run with READ_ONLY=1 and ask the agent to find and read README.md from the
+// repository root. This mode grants only the starting directory, also
+// visible to the agent as /workspace.
+//
 // Usage:
 //
 //	GEMINI_API_KEY=<your-key> go run ./examples/tui-chat
@@ -117,13 +121,21 @@ func main() {
 	if err != nil {
 		cwd = workDir
 	}
-	tools.NewFindTool(g, cwd)
-	tools.NewReadTool(g, cwd)
 	agentTools := []string{"find", "read"}
 	agentPrompt := "You are a helpful assistant running in a terminal. " +
 		"You have access to find and read tools only. " +
 		"Do not modify files or run commands. Be concise."
-	if !readOnly {
+	if readOnly {
+		workspace, err := tools.NewWorkspace(cwd)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "open read-only workspace: %v\n", err)
+			os.Exit(1)
+		}
+		defer workspace.Close()
+		tools.ReadOnlyTools(g, workspace)
+	} else {
+		tools.NewFindTool(g, cwd)
+		tools.NewReadTool(g, cwd)
 		tools.NewBashTool(g, cwd)
 		tools.NewEditTool(g, cwd)
 		tools.NewWriteTool(g, cwd)

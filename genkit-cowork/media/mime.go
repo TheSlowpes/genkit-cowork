@@ -67,6 +67,16 @@ func DetectImageMimeType(filePath string) string {
 	return ""
 }
 
+// DetectImageMimeTypeFromBytes returns the MIME type of a supported image,
+// or an empty string if the bytes do not identify one.
+func DetectImageMimeTypeFromBytes(data []byte) string {
+	contentType := http.DetectContentType(data)
+	if isValidImageMimeType(contentType) {
+		return contentType
+	}
+	return ""
+}
+
 // DetectMimeType reads the first 512 bytes of a file and returns its MIME type.
 func DetectMimeType(filePath string) string {
 	file, err := os.Open(filePath)

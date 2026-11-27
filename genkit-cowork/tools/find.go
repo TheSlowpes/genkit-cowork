@@ -19,7 +19,9 @@ package tools
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -105,29 +107,61 @@ func NewFindTool(g *genkit.Genkit, cwd string, opts ...FindToolOption) ai.Tool {
 		opt(&options)
 	}
 
+	return defineFindTool(g, "", func(ctx *ai.ToolContext, input FindToolInput) (FindToolOutput, error) {
+		return handleFind(ctx, input, cwd, &options)
+	})
+}
+
+// NewWorkspaceFindTool registers find with read-only access to the workspace.
+// The search path is workspace-relative or guest absolute. Matches are
+// relative to the search directory, and SearchPath is a guest absolute path.
+func NewWorkspaceFindTool(g *genkit.Genkit, workspace *Workspace) ai.Tool {
+	return defineFindTool(g, workspace.pathDescription(), func(ctx *ai.ToolContext, input FindToolInput) (FindToolOutput, error) {
+		return runFind(ctx, input, func(pattern, searchPath string, limit int) ([]string, string, error) {
+			return findWorkspaceFiles(ctx, workspace, pattern, searchPath, limit)
+		})
+	})
+}
+
+func defineFindTool(g *genkit.Genkit, pathDescription string, handler func(*ai.ToolContext, FindToolInput) (FindToolOutput, error)) ai.Tool {
 	description := fmt.Sprintf(
 		"Find files by glob pattern. Supports ** for recursive matches and returns paths relative to the search directory. "+
-			"Respects simple .gitignore patterns. Output is truncated to %d results or %s (whichever is hit first).",
-		DefaultMaxFiles, FormatSize(DefaultMaxBytes),
+			"Respects simple .gitignore patterns. Output is truncated to %d results or %s (whichever is hit first).%s",
+		DefaultMaxFiles, FormatSize(DefaultMaxBytes), pathDescription,
 	)
 
-	return genkit.DefineTool(
-		g,
-		"find",
-		description,
-		func(ctx *ai.ToolContext, input FindToolInput) (FindToolOutput, error) {
-			return handleFind(ctx, input, cwd, &options)
-		},
-	)
+	return genkit.DefineTool(g, "find", description, handler)
 }
 
 func handleFind(ctx context.Context, input FindToolInput, cwd string, options *findToolOptions) (FindToolOutput, error) {
+	return runFind(ctx, input, func(pattern, searchPath string, limit int) ([]string, string, error) {
+		if options == nil || options.operator == nil {
+			return nil, "", fmt.Errorf("find operator is not configured")
+		}
+
+		absolutePath := resolveToCwd(searchPath, cwd)
+		exists, err := options.operator.Exists(ctx, absolutePath)
+		if err != nil {
+			return nil, "", fmt.Errorf("cannot access search directory: %w", err)
+		}
+		if !exists {
+			return nil, "", fmt.Errorf("search directory not found: %s", absolutePath)
+		}
+		ignore, err := options.operator.IgnorePatterns(ctx, absolutePath)
+		if err != nil {
+			return nil, "", err
+		}
+		matches, err := options.operator.Glob(ctx, pattern, absolutePath, limit, ignore)
+		if err != nil {
+			return nil, "", err
+		}
+		return formatFindMatches(matches, absolutePath), absolutePath, nil
+	})
+}
+
+func runFind(ctx context.Context, input FindToolInput, search func(pattern, searchPath string, limit int) ([]string, string, error)) (FindToolOutput, error) {
 	if err := ctx.Err(); err != nil {
 		return FindToolOutput{}, fmt.Errorf("operation cancelled")
-	}
-
-	if options == nil || options.operator == nil {
-		return FindToolOutput{}, fmt.Errorf("find operator is not configured")
 	}
 
 	pattern := strings.TrimSpace(input.Pattern)
@@ -143,26 +177,12 @@ func handleFind(ctx context.Context, input FindToolInput, cwd string, options *f
 	if strings.TrimSpace(searchPath) == "" {
 		searchPath = "."
 	}
-	absolutePath := resolveToCwd(searchPath, cwd)
-
-	exists, err := options.operator.Exists(ctx, absolutePath)
-	if err != nil {
-		return FindToolOutput{}, fmt.Errorf("cannot access search directory: %w", err)
-	}
-	if !exists {
-		return FindToolOutput{}, fmt.Errorf("search directory not found: %s", absolutePath)
-	}
-
 	limit := input.Limit
 	if limit <= 0 {
 		limit = DefaultMaxFiles
 	}
 
-	ignore, err := options.operator.IgnorePatterns(ctx, absolutePath)
-	if err != nil {
-		return FindToolOutput{}, err
-	}
-	matches, err := options.operator.Glob(ctx, pattern, absolutePath, limit+1, ignore)
+	formatted, searchPath, err := search(pattern, searchPath, limit+1)
 	if err != nil {
 		return FindToolOutput{}, err
 	}
@@ -170,7 +190,6 @@ func handleFind(ctx context.Context, input FindToolInput, cwd string, options *f
 		return FindToolOutput{}, fmt.Errorf("operation cancelled")
 	}
 
-	formatted := formatFindMatches(matches, absolutePath)
 	truncatedBy := ""
 	truncated := false
 	if len(formatted) > limit {
@@ -190,18 +209,87 @@ func handleFind(ctx context.Context, input FindToolInput, cwd string, options *f
 	return FindToolOutput{
 		Matches:     formatted,
 		Count:       len(formatted),
-		SearchPath:  absolutePath,
+		SearchPath:  searchPath,
 		Pattern:     pattern,
 		Truncated:   truncated,
 		TruncatedBy: truncatedBy,
 	}, nil
 }
 
+func findWorkspaceFiles(ctx context.Context, workspace *Workspace, pattern, searchPath string, limit int) ([]string, string, error) {
+	rel, err := workspace.resolve(searchPath)
+	if err != nil {
+		return nil, "", fmt.Errorf("cannot access search directory: %w", err)
+	}
+	dir, err := workspace.root.OpenRoot(rel)
+	if err != nil {
+		return nil, "", fmt.Errorf("cannot access search directory: %w", err)
+	}
+	defer dir.Close()
+
+	ignore, err := parseGitignore(readWorkspaceFile(ctx, dir, ".gitignore"))
+	if err != nil {
+		return nil, "", err
+	}
+	files := workspaceFindFS{FS: dir.FS(), ctx: ctx, root: dir}
+	matches, err := globMatches(ctx, pattern, ".", limit, ignore, true, func(visit fs.WalkDirFunc) error {
+		return fs.WalkDir(files, ".", visit)
+	})
+	return matches, path.Join(workspace.guestPath, rel), err
+}
+
+type workspaceFindFS struct {
+	fs.FS
+	ctx  context.Context
+	root *os.Root
+}
+
+func (w workspaceFindFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	// Open as a directory so a replaced entry cannot make the walk open
+	// a special file. Use the directory handle for entry metadata as well.
+	dir, err := w.root.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	file, err := dir.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	names, err := file.Readdirnames(-1)
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(names)
+	entries := make([]fs.DirEntry, 0, len(names))
+	for _, name := range names {
+		if err := w.ctx.Err(); err != nil {
+			return nil, err
+		}
+		info, err := dir.Lstat(name)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, fs.FileInfoToDirEntry(info))
+	}
+	return entries, nil
+}
+
 func globFiles(ctx context.Context, pattern, root string, limit int, ignore []string) ([]string, error) {
+	return globMatches(ctx, pattern, root, limit, ignore, false, func(visit fs.WalkDirFunc) error {
+		return filepath.WalkDir(root, visit)
+	})
+}
+
+func globMatches(ctx context.Context, pattern, root string, limit int, ignore []string, regularOnly bool, walk func(fs.WalkDirFunc) error) ([]string, error) {
 	matcher := newGitignoreMatcher(ignore)
 	matches := make([]string, 0)
 
-	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+	err := walk(func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -226,7 +314,7 @@ func globFiles(ctx context.Context, pattern, root string, limit int, ignore []st
 			return nil
 		}
 
-		if entry.IsDir() {
+		if entry.IsDir() || (regularOnly && !entry.Type().IsRegular()) {
 			return nil
 		}
 
@@ -313,7 +401,10 @@ func readGitignore(ctx context.Context, root string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("operation cancelled")
 	}
-	buf, err := os.ReadFile(filepath.Join(root, ".gitignore"))
+	return parseGitignore(os.ReadFile(filepath.Join(root, ".gitignore")))
+}
+
+func parseGitignore(buf []byte, err error) ([]string, error) {
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil

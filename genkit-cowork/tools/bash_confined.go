@@ -36,13 +36,11 @@ import (
 	"github.com/ewhauser/gbash/policy"
 )
 
-const (
-	confinedBashMount       = "/workspace"
-	confinedBashStreamLimit = 1 << 20
-)
+const confinedBashStreamLimit = 1 << 20
 
 type confinedBashOperator struct {
 	workspace string
+	mount     string
 	root      *os.Root
 	shell     *gbash.Runtime
 }
@@ -58,13 +56,35 @@ type confinedBashOperator struct {
 // executes only shell builtins and selected Go commands, with no network
 // client or host process execution. It runs in process in trusted applications.
 func NewConfinedBashOperator(workspace string) (BashOperator, error) {
-	if workspace == "" {
-		return nil, fmt.Errorf("confined bash workspace is required")
-	}
-	workspace, err := filepath.Abs(workspace)
+	grant, err := NewWorkspace(workspace)
 	if err != nil {
-		return nil, fmt.Errorf("resolve confined bash workspace: %w", err)
+		return nil, err
 	}
+	operator, err := grant.NewConfinedBashOperator()
+	if err != nil {
+		_ = grant.Close()
+	}
+	return operator, err
+}
+
+// NewConfinedBashOperator creates a read-write Bash operator that uses this
+// workspace's directory and guest path. Register it with WithCustomBashOperator.
+// Pass an empty cwd to NewBashTool to start at the workspace root, or pass an
+// existing host directory within the grant. Keep the workspace open while
+// the operator is in use. Mounts that overlap the interpreter's own paths
+// (such as /tmp or /usr/bin) are rejected.
+func (w *Workspace) NewConfinedBashOperator() (BashOperator, error) {
+	if w == nil || w.root == nil {
+		return nil, fmt.Errorf("workspace is not configured")
+	}
+	// Bootstrap paths for the interpreter itself must stay in memory.
+	for _, reserved := range []string{"/bin", "/usr/bin", "/home/agent", "/tmp", "/dev"} {
+		if w.guestPath == reserved || strings.HasPrefix(w.guestPath, reserved+"/") ||
+			strings.HasPrefix(reserved, w.guestPath+"/") {
+			return nil, fmt.Errorf("workspace guest path %q overlaps confined Bash path %q", w.guestPath, reserved)
+		}
+	}
+
 	// Use an allowlist. The upstream default includes commands like help,
 	// whose conformance mode consults a host environment variable.
 	defaults := gbash.DefaultRegistry()
@@ -79,10 +99,6 @@ func NewConfinedBashOperator(workspace string) (BashOperator, error) {
 		}
 	}
 
-	root, err := os.OpenRoot(workspace)
-	if err != nil {
-		return nil, fmt.Errorf("open confined bash workspace: %w", err)
-	}
 	// Keep the interpreter's own files (for example, /bin and /tmp) in memory.
 	// Keep gbash's default policy of denying symlink traversal.
 	shell, err := gbash.New(
@@ -92,24 +108,23 @@ func NewConfinedBashOperator(workspace string) (BashOperator, error) {
 			MaxStderrBytes: confinedBashStreamLimit,
 		}),
 		gbash.WithFileSystem(gbash.MountableFileSystem(gbash.MountableFileSystemOptions{
-			WorkingDir: confinedBashMount,
+			WorkingDir: w.guestPath,
 			Mounts: []gbfs.MountConfig{{
-				MountPoint: confinedBashMount,
+				MountPoint: w.guestPath,
 				Factory: gbfs.FactoryFunc(func(context.Context) (gbfs.FileSystem, error) {
-					return bashWorkspace{root: root}, nil
+					return bashWorkspace{root: w.root}, nil
 				}),
 			}},
 		})),
 	)
 	if err != nil {
-		_ = root.Close()
 		return nil, fmt.Errorf("initialize confined bash: %w", err)
 	}
-	return &confinedBashOperator{workspace: workspace, root: root, shell: shell}, nil
+	return &confinedBashOperator{workspace: w.hostDir, mount: w.guestPath, root: w.root, shell: shell}, nil
 }
 
 func (o *confinedBashOperator) bashToolDescription() string {
-	return "The disk workspace is mounted at " + confinedBashMount + ". "
+	return "The disk workspace is mounted at " + o.mount + ". "
 }
 
 // Exec runs a script within the workspace. cwd uses host path syntax, as it
@@ -129,7 +144,7 @@ func (o *confinedBashOperator) Exec(ctx context.Context, cmd, cwd string, timeou
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", -1, fmt.Errorf("bash working directory is outside the workspace")
 	}
-	workDir := path.Join(confinedBashMount, filepath.ToSlash(rel))
+	workDir := path.Join(o.mount, filepath.ToSlash(rel))
 
 	var duration time.Duration
 	if timeout != nil {
