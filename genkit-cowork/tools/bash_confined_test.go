@@ -139,8 +139,10 @@ func TestConfinedBashSpawnHook(t *testing.T) {
 	}
 }
 
-func TestWrappedConfinedBashSpawnHook(t *testing.T) {
+func TestWrappedConfinedBashHostDefaults(t *testing.T) {
 	t.Setenv("COWORK_TEST_HOST_ENV", "synthetic-host-value")
+	hostTemp := t.TempDir()
+	t.Setenv("TMPDIR", hostTemp)
 	workspace := t.TempDir()
 	operator, err := NewConfinedBashOperator(workspace)
 	if err != nil {
@@ -159,9 +161,68 @@ func TestWrappedConfinedBashSpawnHook(t *testing.T) {
 	if out.ExitCode != 0 || out.Content != "unset" {
 		t.Fatalf("wrapped confined Bash output = %+v, want unset", out)
 	}
+	out = runBashTool(t, tool, `printf '%s\n' {1..2200}`)
+	if out.ExitCode != 0 || out.FullOutputPath != "" || !strings.Contains(out.Content, "Showing lines") {
+		t.Fatalf("wrapped confined Bash output: exit=%d, path=%q, length=%d; want only a truncated preview", out.ExitCode, out.FullOutputPath, len(out.Content))
+	}
+	if entries, err := os.ReadDir(hostTemp); err != nil || len(entries) != 0 {
+		t.Fatalf("host temp directory contains %v, err=%v; want no transcript", entries, err)
+	}
 }
 
 type forwardingBashOperator struct{ BashOperator }
+
+func TestConfinedBashKeepsOriginalWorkspace(t *testing.T) {
+	parent := t.TempDir()
+	original := filepath.Join(parent, "original")
+	replacement := filepath.Join(parent, "replacement")
+	workspace := filepath.Join(parent, "workspace")
+	for _, dir := range []string{original, replacement} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "marker.txt"), []byte(filepath.Base(dir)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(original, workspace); err != nil {
+		t.Fatal(err)
+	}
+	operator, err := NewConfinedBashOperator(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool := NewBashTool(genkit.Init(t.Context()), workspace, WithCustomBashOperator(operator))
+	if out := runBashTool(t, tool, "cat marker.txt"); out.ExitCode != 0 || out.Content != "original" {
+		t.Fatalf("initial workspace output = %+v, want original", out)
+	}
+	moved := filepath.Join(parent, "moved")
+	if err := os.Rename(original, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(workspace); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(replacement, workspace); err != nil {
+		t.Fatal(err)
+	}
+	out := runBashTool(t, tool, "set -e; cat marker.txt; printf 'saved' > saved.txt")
+	if out.ExitCode != 0 || out.Content != "original" {
+		t.Fatalf("workspace output after host path change = %+v, want original", out)
+	}
+	if data, err := os.ReadFile(filepath.Join(moved, "saved.txt")); err != nil || string(data) != "saved" {
+		t.Fatalf("saved file in original workspace = %q, %v; want saved", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(replacement, "saved.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("saved file in replacement workspace: %v, want not exist", err)
+	}
+	if err := os.Remove(workspace); err != nil {
+		t.Fatal(err)
+	}
+	if out := runBashTool(t, tool, "cat saved.txt"); out.ExitCode != 0 || out.Content != "saved" {
+		t.Fatalf("workspace output after removing host symlink = %+v, want saved", out)
+	}
+}
 
 func TestConfinedBashOutputAndCancellation(t *testing.T) {
 	workspace := t.TempDir()

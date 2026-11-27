@@ -19,6 +19,8 @@ package tools
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -65,6 +67,28 @@ func TestBashHostSpawnHook(t *testing.T) {
 	out := runBashTool(t, tool, "echo test")
 	if out.ExitCode != 0 || strings.TrimSpace(out.Content) != "changed" {
 		t.Fatalf("host Bash hook output = %+v, want changed", out)
+	}
+}
+
+func TestBashHostRetainsFullOutput(t *testing.T) {
+	workspace := t.TempDir()
+	full := strings.Repeat("line\n", DefaultMaxLines+1)
+	if err := os.WriteFile(filepath.Join(workspace, "output.txt"), []byte(full), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := "cat output.txt"
+	if runtime.GOOS == "windows" {
+		cmd = "type output.txt"
+	}
+	tool := NewBashTool(genkit.Init(t.Context()), workspace)
+	out := runBashTool(t, tool, cmd)
+	if out.ExitCode != 0 || out.FullOutputPath == "" || !strings.Contains(out.Content, out.FullOutputPath) {
+		t.Fatalf("host output: exit=%d, transcript=%q; want a successful run with transcript", out.ExitCode, out.FullOutputPath)
+	}
+	t.Cleanup(func() { _ = os.Remove(out.FullOutputPath) })
+	data, err := os.ReadFile(out.FullOutputPath)
+	if err != nil || string(data) != full {
+		t.Fatalf("host transcript: %d bytes, err=%v; want %d bytes and no error", len(data), err, len(full))
 	}
 }
 

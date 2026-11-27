@@ -17,5 +17,6 @@
 // Package tools provides pluggable Genkit tool implementations for agent
 // capabilities, including bash, find, read, edit, and write operations.
 // Bash uses the host shell by default and accepts an opt-in confined operator
-// for a caller-granted disk workspace.
+// bound to a caller-granted disk directory. Only the built-in host Bash tool
+// saves full output to host temporary files.
 package tools
