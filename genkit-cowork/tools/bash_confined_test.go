@@ -14,7 +14,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build linux || darwin
+//go:build linux || darwin || windows
 
 package tools
 
@@ -22,8 +22,11 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -32,7 +35,7 @@ import (
 )
 
 func TestConfinedBashWorkflows(t *testing.T) {
-	workspace := filepath.Join(t.TempDir(), "workspace ")
+	workspace := filepath.Join(t.TempDir(), "host workspace")
 	if err := os.Mkdir(workspace, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -42,10 +45,7 @@ func TestConfinedBashWorkflows(t *testing.T) {
 	t.Setenv("COWORK_TEST_HOST_ENV", "host")
 	t.Setenv("GBASH_CONFORMANCE_BASH_VERSION_LINE", "host help override")
 
-	operator, err := NewConfinedBashOperator(workspace)
-	if err != nil {
-		t.Fatal(err)
-	}
+	operator := newTestConfinedBashOperator(t, workspace)
 	tool := NewBashTool(genkit.Init(t.Context()), workspace,
 		WithCustomBashOperator(operator),
 		WithCommandPrefix("#!/bin/bash\nset -e\n"),
@@ -89,6 +89,77 @@ cat output.txt
 	}
 }
 
+func TestConfinedBashWorkspaceChangesPersist(t *testing.T) {
+	workspace := filepath.Join(t.TempDir(), "private host workspace")
+	if err := os.Mkdir(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	operator := newTestConfinedBashOperator(t, workspace)
+	tool := NewBashTool(genkit.Init(t.Context()), workspace, WithCustomBashOperator(operator))
+	out := runBashTool(t, tool, `
+set -e
+mkdir notes
+printf 'draft\n' > notes/start.txt
+sed -i 's/draft/edited/' /workspace/notes/start.txt
+mv notes/start.txt /workspace/notes/final.txt
+touch notes/remove.txt
+rm notes/remove.txt
+`)
+	if out.ExitCode != 0 {
+		t.Fatalf("write, edit, rename and remove = %+v", out)
+	}
+
+	// Reopen the grant and register a fresh tool as an app would on restart.
+	if err := operator.root.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := newTestConfinedBashOperator(t, workspace)
+	tool = NewBashTool(genkit.Init(t.Context()), workspace, WithCustomBashOperator(reopened))
+	out = runBashTool(t, tool, `
+set -e
+cd notes
+pwd
+ls
+find /workspace/notes -type f
+cat final.txt
+`)
+	want := "/workspace/notes\nfinal.txt\n/workspace/notes/final.txt\nedited\n"
+	if out.ExitCode != 0 || out.Content != want {
+		t.Fatalf("reopened workspace = %+v, want %q", out, want)
+	}
+}
+
+func newTestConfinedBashOperator(t *testing.T, workspace string) *confinedBashOperator {
+	t.Helper()
+	operator, err := NewConfinedBashOperator(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	confined := operator.(*confinedBashOperator)
+	t.Cleanup(func() { _ = confined.root.Close() })
+	return confined
+}
+
+func makeBashTestSymlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		const windowsPrivilegeNotHeld = syscall.Errno(1314)
+		if runtime.GOOS == "windows" && errors.Is(err, windowsPrivilegeNotHeld) {
+			t.Skip("runner cannot create Windows symbolic links; junction coverage still runs")
+		}
+		t.Fatal(err)
+	}
+}
+
+func makeBashTestJunction(t *testing.T, target, link string) {
+	t.Helper()
+	// Creating a junction requires no symbolic-link privilege.
+	cmd := exec.CommandContext(t.Context(), "cmd.exe", "/d", "/c", "mklink", "/j", link, target)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("create junction: %v: %s", err, out)
+	}
+}
+
 func TestConfinedBashSpawnHook(t *testing.T) {
 	t.Setenv("COWORK_TEST_HOST_ENV", "host")
 	workspace := t.TempDir()
@@ -97,14 +168,9 @@ func TestConfinedBashSpawnHook(t *testing.T) {
 		t.Fatal(err)
 	}
 	outside := t.TempDir()
-	if err := os.WriteFile(filepath.Join(outside, "reference.txt"), []byte("outside grant"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, filepath.Join(workspace, "outside")); err != nil {
-		t.Fatal(err)
-	}
 
-	operator, err := NewConfinedBashOperator(workspace)
+	grant := openTestWorkspace(t, workspace, WithGuestPath("/project/data"))
+	operator, err := grant.NewConfinedBashOperator()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,14 +189,10 @@ func TestConfinedBashSpawnHook(t *testing.T) {
 		}),
 	)
 	out := runBashTool(t, tool, `printf '%s\n' "$PWD/$EXPLICIT"; test -z "${COWORK_TEST_HOST_ENV+x}"`)
-	if out.ExitCode != 0 || out.Content != "/workspace/subdir/from=hook\nprefix" {
+	if out.ExitCode != 0 || out.Content != "/project/data/subdir/from=hook\nprefix" {
 		t.Fatalf("spawn hook output = %+v, want guest cwd, explicit environment and prefix", out)
 	}
-	out = runBashTool(t, tool, `if cat /workspace/outside/reference.txt; then exit 1; fi`)
-	if out.ExitCode != 0 || strings.Contains(out.Content, "outside grant") {
-		t.Fatalf("read through an out-of-workspace link = %+v, want access denied", out)
-	}
-	for _, deniedCwd := range []string{outside, filepath.Join(workspace, "outside"), filepath.Join(workspace, "missing")} {
+	for _, deniedCwd := range []string{outside, filepath.Join(workspace, "missing")} {
 		hookCwd = deniedCwd
 		if _, err := tool.RunRaw(t.Context(), BashToolInput{Command: "touch created.txt"}); err == nil {
 			t.Errorf("spawn hook working directory %q was accepted", deniedCwd)
@@ -139,6 +201,22 @@ func TestConfinedBashSpawnHook(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(workspace, "missing")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("stat missing hook directory: %v, want not exist", err)
 	}
+	t.Run("symlink", func(t *testing.T) {
+		if err := os.WriteFile(filepath.Join(outside, "reference.txt"), []byte("outside grant"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(workspace, "outside")
+		makeBashTestSymlink(t, outside, link)
+		hookCwd = subdir
+		out := runBashTool(t, tool, `if cat /project/data/outside/reference.txt; then exit 1; fi`)
+		if out.ExitCode != 0 || strings.Contains(out.Content, "outside grant") {
+			t.Fatalf("read through an out-of-workspace link = %+v, want access denied", out)
+		}
+		hookCwd = link
+		if _, err := tool.RunRaw(t.Context(), BashToolInput{Command: "touch created.txt"}); err == nil {
+			t.Error("spawn hook accepted a link outside the workspace")
+		}
+	})
 }
 
 func TestWrappedConfinedBashHostDefaults(t *testing.T) {
@@ -146,10 +224,7 @@ func TestWrappedConfinedBashHostDefaults(t *testing.T) {
 	hostTemp := t.TempDir()
 	t.Setenv("TMPDIR", hostTemp)
 	workspace := t.TempDir()
-	operator, err := NewConfinedBashOperator(workspace)
-	if err != nil {
-		t.Fatal(err)
-	}
+	operator := newTestConfinedBashOperator(t, workspace)
 	tool := NewBashTool(genkit.Init(t.Context()), workspace,
 		WithCustomBashOperator(forwardingBashOperator{operator}),
 		WithBeforeSpawnHook(func(in BashSpawnContext) BashSpawnContext {
@@ -187,27 +262,28 @@ func TestConfinedBashKeepsOriginalWorkspace(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.Symlink(original, workspace); err != nil {
-		t.Fatal(err)
+	linkDirectory := makeBashTestSymlink
+	if runtime.GOOS == "windows" {
+		linkDirectory = makeBashTestJunction
 	}
-	operator, err := NewConfinedBashOperator(workspace)
-	if err != nil {
-		t.Fatal(err)
-	}
+	linkDirectory(t, original, workspace)
+	operator := newTestConfinedBashOperator(t, workspace)
 	tool := NewBashTool(genkit.Init(t.Context()), workspace, WithCustomBashOperator(operator))
 	if out := runBashTool(t, tool, "cat marker.txt"); out.ExitCode != 0 || out.Content != "original" {
 		t.Fatalf("initial workspace output = %+v, want original", out)
 	}
-	moved := filepath.Join(parent, "moved")
-	if err := os.Rename(original, moved); err != nil {
-		t.Fatal(err)
+	moved := original
+	if runtime.GOOS != "windows" {
+		// Windows locks the granted directory against rename while open.
+		moved = filepath.Join(parent, "moved")
+		if err := os.Rename(original, moved); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.Remove(workspace); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(replacement, workspace); err != nil {
-		t.Fatal(err)
-	}
+	linkDirectory(t, replacement, workspace)
 	out := runBashTool(t, tool, "set -e; cat marker.txt; printf 'saved' > saved.txt")
 	if out.ExitCode != 0 || out.Content != "original" {
 		t.Fatalf("workspace output after host path change = %+v, want original", out)
@@ -228,10 +304,7 @@ func TestConfinedBashKeepsOriginalWorkspace(t *testing.T) {
 
 func TestConfinedBashOutputAndCancellation(t *testing.T) {
 	workspace := t.TempDir()
-	operator, err := NewConfinedBashOperator(workspace)
-	if err != nil {
-		t.Fatal(err)
-	}
+	operator := newTestConfinedBashOperator(t, workspace)
 	tool := NewBashTool(genkit.Init(t.Context()), workspace, WithCustomBashOperator(operator))
 	out := runBashTool(t, tool, `printf 'first\n'; printf 'second\n' >&2; printf 'third\n'`)
 	if want := "first\nsecond\nthird\n"; out.ExitCode != 0 || out.Content != want {
@@ -252,10 +325,7 @@ func TestConfinedBashOutputAndCancellation(t *testing.T) {
 
 func TestConfinedBashCaptureLimit(t *testing.T) {
 	workspace := t.TempDir()
-	operator, err := NewConfinedBashOperator(workspace)
-	if err != nil {
-		t.Fatal(err)
-	}
+	operator := newTestConfinedBashOperator(t, workspace)
 	const streamLimit = 1 << 20
 	if err := os.WriteFile(filepath.Join(workspace, "fill.txt"), []byte(strings.Repeat("x", streamLimit)), 0o600); err != nil {
 		t.Fatal(err)
@@ -279,10 +349,7 @@ func TestConfinedBashTouchAboveReadLimit(t *testing.T) {
 	if err := os.Truncate(target, size); err != nil {
 		t.Fatal(err)
 	}
-	operator, err := NewConfinedBashOperator(workspace)
-	if err != nil {
-		t.Fatal(err)
-	}
+	operator := newTestConfinedBashOperator(t, workspace)
 	tool := NewBashTool(genkit.Init(t.Context()), workspace, WithCustomBashOperator(operator))
 	if out := runBashTool(t, tool, `touch -d "2001-02-03 04:05:06 UTC" large.txt`); out.ExitCode != 0 {
 		t.Fatalf("touch large.txt = %+v, want success", out)
@@ -305,13 +372,8 @@ func TestConfinedBashDeniesRelativeSymlinkTraversal(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(workspace, "file.txt"), []byte("workspace file"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("file.txt", filepath.Join(workspace, "link.txt")); err != nil {
-		t.Fatal(err)
-	}
-	operator, err := NewConfinedBashOperator(workspace)
-	if err != nil {
-		t.Fatal(err)
-	}
+	makeBashTestSymlink(t, "file.txt", filepath.Join(workspace, "link.txt"))
+	operator := newTestConfinedBashOperator(t, workspace)
 	tool := NewBashTool(genkit.Init(t.Context()), workspace, WithCustomBashOperator(operator))
 	if out := runBashTool(t, tool, "cat link.txt"); out.ExitCode == 0 || strings.Contains(out.Content, "workspace file") {
 		t.Fatalf("cat link.txt = %+v, want symlink traversal denied", out)
@@ -319,6 +381,9 @@ func TestConfinedBashDeniesRelativeSymlinkTraversal(t *testing.T) {
 }
 
 func TestConfinedBashCopyPreservesOrdinaryPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows maps permissions to a read-only attribute")
+	}
 	workspace := t.TempDir()
 	source := filepath.Join(workspace, "source.txt")
 	if err := os.WriteFile(source, []byte("copy me"), 0o600); err != nil {
@@ -336,10 +401,7 @@ func TestConfinedBashCopyPreservesOrdinaryPermissions(t *testing.T) {
 	if info.Mode()&special != special {
 		t.Skip("fixture filesystem did not retain all special mode bits")
 	}
-	operator, err := NewConfinedBashOperator(workspace)
-	if err != nil {
-		t.Fatal(err)
-	}
+	operator := newTestConfinedBashOperator(t, workspace)
 	tool := NewBashTool(genkit.Init(t.Context()), workspace, WithCustomBashOperator(operator))
 	if out := runBashTool(t, tool, "cp --preserve=mode source.txt copy.txt"); out.ExitCode != 0 {
 		t.Fatalf("cp --preserve=mode = %+v, want success", out)

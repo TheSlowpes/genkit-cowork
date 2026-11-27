@@ -14,7 +14,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build !linux && !darwin
+//go:build !linux && !darwin && !windows
 
 package tools
 
@@ -23,12 +23,12 @@ import (
 	"runtime"
 )
 
-// NewConfinedBashOperator is unavailable outside Linux and macOS.
+// NewConfinedBashOperator is unavailable outside Linux, macOS, and Windows.
 func NewConfinedBashOperator(workspace string) (BashOperator, error) {
 	return nil, fmt.Errorf("confined bash is not supported on %s", runtime.GOOS)
 }
 
-// NewConfinedBashOperator is unavailable outside Linux and macOS.
+// NewConfinedBashOperator is unavailable outside Linux, macOS, and Windows.
 func (w *Workspace) NewConfinedBashOperator() (BashOperator, error) {
 	return NewConfinedBashOperator("")
 }

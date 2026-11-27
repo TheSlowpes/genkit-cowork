@@ -42,7 +42,7 @@ tasks:
   test:tools:
     desc: Run the tools package tests
     cmds:
-      - go test ./genkit-cowork/tools
+      - go test ./genkit-cowork/tools {{.CLI_ARGS}}
 
   ci:
     desc: Run the same setup, checks, tests, and build as Linux CI
