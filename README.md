@@ -60,7 +60,8 @@ For individual registration, use `NewWorkspaceFindTool` or
 `NewWorkspaceReadTool`. Both accept paths relative to the workspace and
 absolute paths under its guest mount. The mount defaults to `/workspace`.
 `find` returns paths relative to its search directory and reports that
-directory as a guest absolute path.
+directory as a guest absolute path. The search directory's `.gitignore` can
+be a relative symlink to another file in the workspace.
 
 `NewBashTool` uses the host shell by default. To try the in-process Go
 interpreter on Linux or macOS, register it separately with the same workspace:

@@ -147,6 +147,37 @@ func TestWorkspaceToolsRestrictPaths(t *testing.T) {
 	})
 }
 
+func TestWorkspaceFindReadsLinkedGitignore(t *testing.T) {
+	hostDir := t.TempDir()
+	searchDir := filepath.Join(hostDir, "notes")
+	rulesDir := filepath.Join(hostDir, "rules")
+	for _, dir := range []string{searchDir, rulesDir} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTestFile(t, filepath.Join(rulesDir, "ignore"), "hidden.txt\n")
+	writeTestFile(t, filepath.Join(rulesDir, "outside-search.txt"), "fixture")
+	writeTestFile(t, filepath.Join(searchDir, "hidden.txt"), "fixture")
+	writeTestFile(t, filepath.Join(searchDir, "visible.txt"), "fixture")
+
+	for _, link := range []struct{ target, name string }{
+		{filepath.Join("..", "rules", "ignore"), ".gitignore"},
+		{filepath.Join("..", "rules"), "linked-rules"},
+	} {
+		if err := os.Symlink(link.target, filepath.Join(searchDir, link.name)); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("cannot create Windows symlink: %v", err)
+			}
+			t.Fatal(err)
+		}
+	}
+
+	g := genkit.Init(t.Context())
+	find := NewWorkspaceFindTool(g, openTestWorkspace(t, hostDir))
+	assertFindResult(t, find, FindToolInput{Path: "notes"}, "/workspace/notes", []string{"visible.txt"})
+}
+
 func TestWorkspaceStaysBoundToOpenedDirectory(t *testing.T) {
 	parent := t.TempDir()
 	hostDir := filepath.Join(parent, "grant")

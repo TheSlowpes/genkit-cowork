@@ -115,6 +115,7 @@ func NewFindTool(g *genkit.Genkit, cwd string, opts ...FindToolOption) ai.Tool {
 // NewWorkspaceFindTool registers find with read-only access to the workspace.
 // The search path is workspace-relative or guest absolute. Matches are
 // relative to the search directory, and SearchPath is a guest absolute path.
+// The search directory's .gitignore may be a relative symlink within the workspace.
 func NewWorkspaceFindTool(g *genkit.Genkit, workspace *Workspace) ai.Tool {
 	return defineFindTool(g, workspace.pathDescription(), func(ctx *ai.ToolContext, input FindToolInput) (FindToolOutput, error) {
 		return runFind(ctx, input, func(pattern, searchPath string, limit int) ([]string, string, error) {
@@ -227,7 +228,8 @@ func findWorkspaceFiles(ctx context.Context, workspace *Workspace, pattern, sear
 	}
 	defer dir.Close()
 
-	ignore, err := parseGitignore(readWorkspaceFile(ctx, dir, ".gitignore"))
+	// Allow .gitignore links to files elsewhere in the workspace.
+	ignore, err := parseGitignore(readWorkspaceFile(ctx, workspace.root, path.Join(rel, ".gitignore")))
 	if err != nil {
 		return nil, "", err
 	}
