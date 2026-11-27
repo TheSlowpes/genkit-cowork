@@ -84,6 +84,7 @@ func NewConfinedBashOperator(workspace string) (BashOperator, error) {
 		return nil, fmt.Errorf("open confined bash workspace: %w", err)
 	}
 	// Keep the interpreter's own files (for example, /bin and /tmp) in memory.
+	// Keep gbash's default policy of denying symlink traversal.
 	shell, err := gbash.New(
 		gbash.WithRegistry(registry),
 		gbash.WithLimitOverrides(policy.Limits{

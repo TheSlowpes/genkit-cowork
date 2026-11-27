@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -77,7 +76,8 @@ func TestBashHostRetainsFullOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := "cat output.txt"
-	if runtime.GOOS == "windows" {
+	shell, _ := shellCommand()
+	if shell == "cmd" {
 		cmd = "type output.txt"
 	}
 	tool := NewBashTool(genkit.Init(t.Context()), workspace)

@@ -44,41 +44,42 @@ func (w bashWorkspace) Open(ctx context.Context, name string) (gbfs.File, error)
 }
 
 func (w bashWorkspace) OpenFile(ctx context.Context, name string, flags int, mode fs.FileMode) (gbfs.File, error) {
-	file, err := w.openFile(ctx, name, flags, mode)
+	file, info, err := w.openFile(ctx, name, flags, mode)
 	if err != nil {
 		return nil, err
+	}
+	if flags&os.O_WRONLY == 0 && info.Mode().IsRegular() && info.Size() > gbfs.DefaultHostMaxFileReadBytes {
+		_ = file.Close()
+		return nil, fmt.Errorf("workspace file exceeds the %d-byte read limit", gbfs.DefaultHostMaxFileReadBytes)
 	}
 	return file, nil
 }
 
-func (w bashWorkspace) openFile(ctx context.Context, name string, flags int, mode fs.FileMode) (*os.File, error) {
+// openFile checks the rooted descriptor for both content access and metadata
+// updates. Only content access applies the read size limit.
+func (w bashWorkspace) openFile(ctx context.Context, name string, flags int, mode fs.FileMode) (*os.File, fs.FileInfo, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	rel := bashWorkspacePath(name)
 	// Reject special files before open; nonblocking open and fstat also
 	// avoid waiting on a FIFO if an entry changes between the two calls.
 	if info, err := w.root.Stat(rel); err == nil && !info.Mode().IsRegular() && !info.IsDir() {
-		return nil, fs.ErrPermission
+		return nil, nil, fs.ErrPermission
 	}
 	file, err := w.root.OpenFile(rel, flags|unix.O_NONBLOCK, mode.Perm())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	info, err := file.Stat()
-	if err == nil {
-		switch {
-		case !info.Mode().IsRegular() && !info.IsDir():
-			err = fs.ErrPermission
-		case flags&os.O_WRONLY == 0 && info.Mode().IsRegular() && info.Size() > gbfs.DefaultHostMaxFileReadBytes:
-			err = fmt.Errorf("workspace file exceeds the %d-byte read limit", gbfs.DefaultHostMaxFileReadBytes)
-		}
+	if err == nil && !info.Mode().IsRegular() && !info.IsDir() {
+		err = fs.ErrPermission
 	}
 	if err != nil {
 		_ = file.Close()
-		return nil, err
+		return nil, nil, err
 	}
-	return file, nil
+	return file, info, nil
 }
 
 func (w bashWorkspace) Stat(_ context.Context, name string) (fs.FileInfo, error) {
@@ -189,16 +190,19 @@ func (w bashWorkspace) Chown(context.Context, string, uint32, uint32, bool) erro
 }
 
 func (w bashWorkspace) Chmod(ctx context.Context, name string, mode fs.FileMode) error {
-	file, err := w.openFile(ctx, name, os.O_RDONLY, 0)
+	file, _, err := w.openFile(ctx, name, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
+	// Copy ordinary permissions only, even when cp asks to preserve the mode.
 	return file.Chmod(mode.Perm())
 }
 
 func (w bashWorkspace) Chtimes(ctx context.Context, name string, atime, mtime time.Time) error {
-	file, err := w.openFile(ctx, name, os.O_RDONLY, 0)
+	// Require a readable descriptor so the type check and update apply to
+	// the same file. Do not fall back to updating by path.
+	file, _, err := w.openFile(ctx, name, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}

@@ -25,7 +25,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	gbfs "github.com/ewhauser/gbash/fs"
 	"github.com/firebase/genkit/go/genkit"
 )
 
@@ -264,5 +266,89 @@ func TestConfinedBashCaptureLimit(t *testing.T) {
 	wantTail := "stderr marker\n\n\n[Output incomplete: the interpreter capture limit was exceeded.]"
 	if err != nil || exit != 0 || len(out) != streamLimit+len(wantTail) || !strings.HasSuffix(out, wantTail) {
 		t.Fatalf("confined Bash capture: exit=%d, err=%v, length=%d, tail=%q", exit, err, len(out), out[max(0, len(out)-100):])
+	}
+}
+
+func TestConfinedBashTouchAboveReadLimit(t *testing.T) {
+	workspace := t.TempDir()
+	target := filepath.Join(workspace, "large.txt")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const size = gbfs.DefaultHostMaxFileReadBytes + 1
+	if err := os.Truncate(target, size); err != nil {
+		t.Fatal(err)
+	}
+	operator, err := NewConfinedBashOperator(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool := NewBashTool(genkit.Init(t.Context()), workspace, WithCustomBashOperator(operator))
+	if out := runBashTool(t, tool, `touch -d "2001-02-03 04:05:06 UTC" large.txt`); out.ExitCode != 0 {
+		t.Fatalf("touch large.txt = %+v, want success", out)
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTime := time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC)
+	if info.Size() != size || !info.ModTime().Equal(wantTime) {
+		t.Fatalf("size = %d, mtime = %v; want %d and %v", info.Size(), info.ModTime(), size, wantTime)
+	}
+	if out := runBashTool(t, tool, "cat large.txt"); out.ExitCode == 0 || !strings.Contains(out.Content, "read limit") {
+		t.Fatalf("cat large.txt = %+v, want read limit error", out)
+	}
+}
+
+func TestConfinedBashDeniesRelativeSymlinkTraversal(t *testing.T) {
+	workspace := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workspace, "file.txt"), []byte("workspace file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("file.txt", filepath.Join(workspace, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	operator, err := NewConfinedBashOperator(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool := NewBashTool(genkit.Init(t.Context()), workspace, WithCustomBashOperator(operator))
+	if out := runBashTool(t, tool, "cat link.txt"); out.ExitCode == 0 || strings.Contains(out.Content, "workspace file") {
+		t.Fatalf("cat link.txt = %+v, want symlink traversal denied", out)
+	}
+}
+
+func TestConfinedBashCopyPreservesOrdinaryPermissions(t *testing.T) {
+	workspace := t.TempDir()
+	source := filepath.Join(workspace, "source.txt")
+	if err := os.WriteFile(source, []byte("copy me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const perms = 0o640
+	const special = os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+	if err := os.Chmod(source, perms|special); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&special != special {
+		t.Skip("fixture filesystem did not retain all special mode bits")
+	}
+	operator, err := NewConfinedBashOperator(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool := NewBashTool(genkit.Init(t.Context()), workspace, WithCustomBashOperator(operator))
+	if out := runBashTool(t, tool, "cp --preserve=mode source.txt copy.txt"); out.ExitCode != 0 {
+		t.Fatalf("cp --preserve=mode = %+v, want success", out)
+	}
+	info, err = os.Stat(filepath.Join(workspace, "copy.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode() != perms {
+		t.Fatalf("copy mode = %v, want %v", info.Mode(), os.FileMode(perms))
 	}
 }

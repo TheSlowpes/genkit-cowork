@@ -99,11 +99,19 @@ and the workflow suggested by `read`, `sed -n '2p' file | head -c 80`. Run them
 with `task test:tools`. The command registry includes `bash`, `cat`, `cp`,
 `env`, `find`, `grep`, `head`, `ls`, `mkdir`, `mv`, `printenv`, `pwd`, `rm`,
 `sed`, `sort`, `tail`, `touch`, `tr`, `uniq`, and `wc`, alongside shell builtins.
-The tests cover the workflows above rather than every flag. The disk mount
-follows relative symlinks within the grant. It rejects absolute symlinks and
-opening special files such as named pipes or devices. Operations that request
-ownership changes, such as `cp --preserve=ownership`, are unsupported. Grant
-a directory whose contents and nested mounts you trust.
+The tests cover the workflows above rather than every flag. The interpreter
+keeps gbash's default policy of denying symlink traversal, including through
+relative links inside the workspace. The disk mount rejects opening special
+files such as named pipes or devices. Grant a directory whose contents and
+nested mounts you trust.
+
+The 10 MiB limit on opening regular files for reading does not apply to `touch`.
+Timestamp updates through ordinary `touch` and permission updates through
+`cp --preserve=mode` require a readable file descriptor. Those updates are
+unsupported on entries the process cannot open for reading. The mount copies
+ordinary permission bits only, dropping setuid, setgid, and sticky bits. The
+`chmod` command and ownership changes such as `cp --preserve=ownership` are
+unsupported.
 
 The candidate uses [gbash v0.0.41](https://github.com/ewhauser/gbash/tree/v0.0.41)
 at `7cc3528b7139d063e1ebc0edb19540c44ed32d40` and takes
