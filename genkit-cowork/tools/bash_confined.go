@@ -17,6 +17,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -25,14 +26,19 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ewhauser/gbash"
 	"github.com/ewhauser/gbash/commands"
 	gbfs "github.com/ewhauser/gbash/fs"
+	"github.com/ewhauser/gbash/policy"
 )
 
-const confinedBashMount = "/workspace"
+const (
+	confinedBashMount       = "/workspace"
+	confinedBashStreamLimit = 1 << 20
+)
 
 type confinedBashOperator struct {
 	root  string
@@ -87,6 +93,10 @@ func NewConfinedBashOperator(workspace string) (BashOperator, error) {
 	disk := gbfs.ReadWrite(gbfs.ReadWriteOptions{Root: root + string(filepath.Separator)})
 	shell, err := gbash.New(
 		gbash.WithRegistry(registry),
+		gbash.WithLimitOverrides(policy.Limits{
+			MaxStdoutBytes: confinedBashStreamLimit,
+			MaxStderrBytes: confinedBashStreamLimit,
+		}),
 		gbash.WithFileSystem(gbash.MountableFileSystem(gbash.MountableFileSystemOptions{
 			WorkingDir: confinedBashMount,
 			Mounts: []gbfs.MountConfig{{
@@ -153,16 +163,25 @@ func (o *confinedBashOperator) Exec(ctx context.Context, cmd, cwd string, timeou
 	if !info.IsDir() {
 		return "", -1, fmt.Errorf("bash working directory is not a directory: %s", workDir)
 	}
+	var capture confinedBashCapture
+	stdout := confinedBashStream{capture: &capture, remaining: confinedBashStreamLimit}
+	stderr := confinedBashStream{capture: &capture, remaining: confinedBashStreamLimit}
 	result, err := session.Exec(ctx, &gbash.ExecutionRequest{
 		Script:  cmd,
 		Env:     env,
 		WorkDir: workDir,
 		Timeout: duration,
+		Stdout:  &stdout,
+		Stderr:  &stderr,
 	})
 	if result == nil {
 		return "", -1, err
 	}
-	output := result.Stdout + result.Stderr
+	// gbash adds control messages to its result after the stream writes finish.
+	if result.ControlStderr != "" {
+		fmt.Fprintln(&stderr, result.ControlStderr)
+	}
+	output := capture.String()
 	if result.StdoutTruncated || result.StderrTruncated {
 		output += "\n\n[Output incomplete: the interpreter capture limit was exceeded.]"
 	}
@@ -173,4 +192,32 @@ func (o *confinedBashOperator) Exec(ctx context.Context, cmd, cwd string, timeou
 		return output, result.ExitCode, ctxErr
 	}
 	return output, result.ExitCode, err
+}
+
+// confinedBashCapture keeps both streams in write order while each writer
+// enforces its own byte limit.
+type confinedBashCapture struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (c *confinedBashCapture) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
+type confinedBashStream struct {
+	capture   *confinedBashCapture
+	remaining int
+}
+
+func (s *confinedBashStream) Write(p []byte) (int, error) {
+	s.capture.mu.Lock()
+	defer s.capture.mu.Unlock()
+	n := min(len(p), s.remaining)
+	s.capture.buf.Write(p[:n])
+	s.remaining -= n
+	// Consume overflow without stopping the command. gbash reports clipping.
+	return len(p), nil
 }

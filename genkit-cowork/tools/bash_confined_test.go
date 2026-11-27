@@ -139,6 +139,30 @@ func TestConfinedBashSpawnHook(t *testing.T) {
 	}
 }
 
+func TestWrappedConfinedBashSpawnHook(t *testing.T) {
+	t.Setenv("COWORK_TEST_HOST_ENV", "synthetic-host-value")
+	workspace := t.TempDir()
+	operator, err := NewConfinedBashOperator(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool := NewBashTool(genkit.Init(t.Context()), workspace,
+		WithCustomBashOperator(forwardingBashOperator{operator}),
+		WithBeforeSpawnHook(func(in BashSpawnContext) BashSpawnContext {
+			if len(in.Env) != 0 {
+				t.Errorf("wrapped confined Bash hook received %d environment entries, want none", len(in.Env))
+			}
+			return in
+		}),
+	)
+	out := runBashTool(t, tool, `printf '%s' "${COWORK_TEST_HOST_ENV-unset}"`)
+	if out.ExitCode != 0 || out.Content != "unset" {
+		t.Fatalf("wrapped confined Bash output = %+v, want unset", out)
+	}
+}
+
+type forwardingBashOperator struct{ BashOperator }
+
 func TestConfinedBashOutputAndCancellation(t *testing.T) {
 	workspace := t.TempDir()
 	operator, err := NewConfinedBashOperator(workspace)
@@ -146,7 +170,12 @@ func TestConfinedBashOutputAndCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	tool := NewBashTool(genkit.Init(t.Context()), workspace, WithCustomBashOperator(operator))
-	out := runBashTool(t, tool, `printf '%s\n' {1..2200}`)
+	out := runBashTool(t, tool, `printf 'first\n'; printf 'second\n' >&2; printf 'third\n'`)
+	if want := "first\nsecond\nthird\n"; out.ExitCode != 0 || out.Content != want {
+		t.Errorf("confined Bash output = %+v, want %q", out, want)
+	}
+
+	out = runBashTool(t, tool, `printf '%s\n' {1..2200}`)
 	if out.ExitCode != 0 || out.FullOutputPath != "" || !strings.Contains(out.Content, "Showing lines") {
 		t.Fatalf("large confined Bash output: exit=%d, path=%q, content length=%d", out.ExitCode, out.FullOutputPath, len(out.Content))
 	}
@@ -155,5 +184,24 @@ func TestConfinedBashOutputAndCancellation(t *testing.T) {
 	cancel()
 	if _, _, err := operator.Exec(ctx, "touch canceled.txt", workspace, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled command error = %v, want context.Canceled", err)
+	}
+}
+
+func TestConfinedBashCaptureLimit(t *testing.T) {
+	workspace := t.TempDir()
+	operator, err := NewConfinedBashOperator(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const streamLimit = 1 << 20
+	if err := os.WriteFile(filepath.Join(workspace, "fill.txt"), []byte(strings.Repeat("x", streamLimit)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out, exit, err := operator.Exec(t.Context(),
+		`cat fill.txt; printf 'stderr marker\n' >&2; printf 'overflow\n'`, workspace, nil)
+	wantTail := "stderr marker\n\n\n[Output incomplete: the interpreter capture limit was exceeded.]"
+	if err != nil || exit != 0 || len(out) != streamLimit+len(wantTail) || !strings.HasSuffix(out, wantTail) {
+		t.Fatalf("confined Bash capture: exit=%d, err=%v, length=%d, tail=%q", exit, err, len(out), out[max(0, len(out)-100):])
 	}
 }

@@ -44,6 +44,7 @@ type bashToolOptions struct {
 	operator      BashOperator
 	commandPrefix string
 	beforeSpawn   BashSpawnHook
+	seedHostEnv   bool
 }
 
 // BashToolOption configures a BashTool via functional options.
@@ -68,9 +69,11 @@ type BashSpawnContext struct {
 type BashSpawnHook func(BashSpawnContext) BashSpawnContext
 
 // WithCustomBashOperator injects a custom BashOperator implementation.
+// Spawn hooks with custom operators start with an empty environment.
 func WithCustomBashOperator(operator BashOperator) BashToolOption {
 	return func(opts *bashToolOptions) {
 		opts.operator = operator
+		opts.seedHostEnv = false
 	}
 }
 
@@ -83,8 +86,9 @@ func WithCommandPrefix(prefix string) BashToolOption {
 }
 
 // WithBeforeSpawnHook registers a hook to modify the spawn context after
-// applying the command prefix. NewConfinedBashOperator starts the hook with
-// an empty environment so the hook can supply explicit values.
+// applying the command prefix. Only the built-in host operator seeds the hook
+// with the host shell environment. For a custom operator, supply any needed
+// environment values explicitly in the hook.
 func WithBeforeSpawnHook(hook BashSpawnHook) BashToolOption {
 	return func(opts *bashToolOptions) {
 		opts.beforeSpawn = hook
@@ -174,7 +178,8 @@ func shellCommand() (string, string) {
 // The cwd parameter sets the working directory for command execution.
 func NewBashTool(g *genkit.Genkit, cwd string, opts ...BashToolOption) ai.Tool {
 	options := bashToolOptions{
-		operator: &defaultBashOperator{},
+		operator:    &defaultBashOperator{},
+		seedHostEnv: true,
 	}
 	for _, opt := range opts {
 		opt(&options)
@@ -212,7 +217,7 @@ func NewBashTool(g *genkit.Genkit, cwd string, opts ...BashToolOption) ai.Tool {
 
 			if options.beforeSpawn != nil {
 				spawnContext := BashSpawnContext{Cmd: cmd, Cwd: execCwd}
-				if !confined {
+				if options.seedHostEnv {
 					spawnContext.Env = utils.GetShellEnv()
 				}
 				spawnContext = options.beforeSpawn(spawnContext)

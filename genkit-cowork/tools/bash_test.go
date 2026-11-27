@@ -17,7 +17,6 @@
 package tools
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"strings"
@@ -55,12 +54,11 @@ func TestProcessBashOutput_Truncates(t *testing.T) {
 func TestBashHostSpawnHook(t *testing.T) {
 	t.Setenv("COWORK_TEST_HOST_ENV", "host")
 	tool := NewBashTool(genkit.Init(t.Context()), t.TempDir(),
-		WithCustomBashOperator(echoBashOperator{}),
 		WithBeforeSpawnHook(func(in BashSpawnContext) BashSpawnContext {
 			if !strings.Contains(strings.Join(in.Env, "\n"), "COWORK_TEST_HOST_ENV=host") {
 				t.Error("host Bash hook did not receive the host environment")
 			}
-			in.Cmd = "changed"
+			in.Cmd = "echo changed"
 			return in
 		}),
 	)
@@ -68,12 +66,6 @@ func TestBashHostSpawnHook(t *testing.T) {
 	if out.ExitCode != 0 || strings.TrimSpace(out.Content) != "changed" {
 		t.Fatalf("host Bash hook output = %+v, want changed", out)
 	}
-}
-
-type echoBashOperator struct{}
-
-func (echoBashOperator) Exec(_ context.Context, cmd, _ string, _ *int, _ ...ExecOption) (string, int, error) {
-	return cmd, 0, nil
 }
 
 func runBashTool(t *testing.T, tool ai.Tool, command string) BashToolOutput {

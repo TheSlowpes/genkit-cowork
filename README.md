@@ -81,6 +81,11 @@ using a host path. The interpreter supplies virtual environment defaults and
 applies the hook's explicit values. It cannot run host binaries or use the
 network.
 
+Only the built-in host operator prepopulates a spawn hook's environment.
+With any custom operator, including a wrapper, the hook starts empty. If
+your custom host operator's hook relied on inherited values, set the values
+it needs explicitly in `spawn.Env`, as in the example above.
+
 The compatibility tests cover `set -e`, aliases with `shopt -s expand_aliases`,
 and the workflow suggested by `read`, `sed -n '2p' file | head -c 80`. Run them
 with `task test:tools`. The command registry includes `bash`, `cat`, `cp`,
@@ -97,9 +102,10 @@ published. The candidate runs inside a trusted application process.
 Before switching the default, Windows needs a writable disk backend, the file
 tools need to share guest paths and mounts, and execution needs a finite
 default timeout and a limit that stops scripts on output overflow. This
-candidate honors the caller's context and optional timeout. gbash clips
-captured stdout and stderr at 1 MiB each before the tool formats a preview.
-Full transcripts are not retained yet.
+candidate honors the caller's context and optional timeout. The tool captures
+stdout and stderr together in write order, keeping up to 1 MiB per stream.
+The preview marks the output incomplete if either stream exceeds that limit.
+Full confined transcripts are not retained yet.
 
 ### 3. Set up message handling
 
