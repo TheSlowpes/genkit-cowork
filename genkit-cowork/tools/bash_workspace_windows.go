@@ -26,6 +26,9 @@ const bashWorkspaceOpenFlags = 0
 
 // Chmod updates the Windows read-only attribute through the rooted handle.
 func (w bashWorkspace) Chmod(ctx context.Context, name string, mode fs.FileMode) error {
+	if w.readOnly {
+		return fs.ErrPermission
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -37,6 +40,9 @@ func (w bashWorkspace) Chmod(ctx context.Context, name string, mode fs.FileMode)
 }
 
 func (w bashWorkspace) Chtimes(ctx context.Context, name string, atime, mtime time.Time) error {
+	if w.readOnly {
+		return fs.ErrPermission
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

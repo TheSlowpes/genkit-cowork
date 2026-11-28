@@ -35,7 +35,11 @@ import (
 
 func TestConfinedBashRetainsCompleteTranscript(t *testing.T) {
 	hostDir := t.TempDir()
-	workspace, err := NewWorkspace(hostDir, WithGuestPath("/project"))
+	referenceDir := t.TempDir()
+	writeTestFile(t, filepath.Join(referenceDir, "first.txt"), "first\n")
+	workspace, err := NewWorkspace(hostDir, WithGuestPath("/project"),
+		WithMount(WorkspaceMount{HostDir: referenceDir, GuestPath: "/reference"}),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,12 +51,15 @@ func TestConfinedBashRetainsCompleteTranscript(t *testing.T) {
 	}
 	bash, read := toolset[0], toolset[2]
 
-	out := runBashTool(t, bash, `printf 'first\n'; printf '%s\n' {1..2200}; printf 'last\n' >&2; exit 7`)
+	out := runBashTool(t, bash, `set -e; cd /reference; cat first.txt; printf '%s\n' {1..2200}; printf 'last\n' >&2; exit 7`)
 	if out.ExitCode != 7 || out.OutputIncomplete || out.StopReason != "" ||
 		path.Dir(out.FullOutputPath) != "/project" || !strings.Contains(out.Content, "Showing lines") ||
 		!strings.Contains(out.Content, "2200\nlast\n") || strings.Contains(out.Content, "first\n") {
 		t.Fatalf("Bash transcript: exit=%d, incomplete=%t, reason=%q, path=%q, preview tail=%q",
 			out.ExitCode, out.OutputIncomplete, out.StopReason, out.FullOutputPath, out.Content[max(0, len(out.Content)-160):])
+	}
+	if entries, err := os.ReadDir(referenceDir); err != nil || len(entries) != 1 || entries[0].Name() != "first.txt" {
+		t.Fatalf("reference directory = %v, %v; want only first.txt", entries, err)
 	}
 	for _, sample := range []struct {
 		line int

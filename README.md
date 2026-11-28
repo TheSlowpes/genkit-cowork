@@ -56,7 +56,7 @@ writeTool := tools.NewWriteTool(g, "/working/dir")
 #### Share a workspace across filesystem tools
 
 `FilesystemTools` registers confined `bash`, `find`, `read`, `edit`, and
-`write` against one directory on Linux, macOS, and Windows. Use `ReadOnlyTools`
+`write` against one workspace on Linux, macOS, and Windows. Use `ReadOnlyTools`
 for just `find` and `read`. The guest mount defaults to `/workspace`. This
 example configures `/project`:
 
@@ -140,8 +140,6 @@ at `7cc3528b7139d063e1ebc0edb19540c44ed32d40` and takes
 as the compatibility reference. This slice uses the upstream Go module as
 published. The candidate runs inside a trusted application process.
 
-Before switching the default, the workspace needs optional mounts.
-
 ##### Confined Bash execution limits and transcripts
 
 Confined Bash stops cooperatively on caller cancellation or deadline. Each
@@ -160,8 +158,9 @@ in the workspace.
 
 The regular tail preview keeps at most 2,000 lines or 50 KiB of script
 output. When that preview omits any complete output, confined Bash attempts
-to save the transcript as `.cowork-bash-<id>.log` at the workspace root. The
-file persists across calls and restarts. Each transcript is at most 1 MiB;
+to save the transcript as `.cowork-bash-<id>.log` at the main workspace
+root, regardless of the script's working directory. The file persists
+across calls and restarts. Each transcript is at most 1 MiB;
 the application or workspace owner is responsible for deleting old transcripts.
 If the file cannot be saved, the preview still returns without a path.
 Preview truncation alone does not set `outputIncomplete`.
@@ -171,6 +170,39 @@ registration as in the example above. For instance, if Bash runs
 `printf '%s\n' {1..2200}` and returns a path, call
 `read` with `{"path": "<fullOutputPath>", "offset": 1, "limit": 100}` to
 inspect the first 100 lines.
+
+#### Grant additional directories
+
+Pass `WithMount` to `NewWorkspace` for each additional directory the tools
+should see. All the registered workspace tools use the same guest paths.
+
+```go
+workspace, err := tools.NewWorkspace("./project",
+    tools.WithMount(tools.WorkspaceMount{
+        HostDir: "./reference", GuestPath: "/reference",
+    }),
+    tools.WithMount(tools.WorkspaceMount{
+        HostDir: "./published", GuestPath: "/published", Writable: true,
+    }),
+)
+if err != nil {
+    return err
+}
+defer workspace.Close()
+```
+
+With this workspace, Bash can run `cat /reference/guide.txt`, `find` can
+search `/reference`, and `read` can open `/reference/guide.txt`. All writes
+through `/reference` are denied. With `FilesystemTools`, Bash, `edit`, and
+`write` can modify files through `/published`. A registration without those
+mounts has no access to them.
+
+Host directories must already exist. Guest paths must be absolute,
+slash-separated, and non-overlapping with the main workspace or each other.
+Confined Bash also reserves `/bin`, `/usr/bin`, `/home/agent`, `/tmp`, and
+`/dev`. Relative tool paths still start in the main workspace. Use separate
+host directories for read-only data: a writable grant that includes the same
+files still permits writes through that grant.
 
 ### 3. Set up message handling
 

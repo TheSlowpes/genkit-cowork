@@ -34,17 +34,24 @@ import (
 
 const defaultGuestPath = "/workspace"
 
-// Workspace grants tools access to one host directory under a guest path.
-// It holds the directory open so tools share the same grant even if the
-// configured host path changes. Use NewWorkspace to open a grant.
+// Workspace grants tools access to a writable host directory and optional
+// additional mounts under guest paths. It holds each directory open so tools
+// share the same grants even if the configured host paths change.
 type Workspace struct {
+	workspaceMount
+	hostDir string
+	mounts  []workspaceMount
+}
+
+type workspaceMount struct {
 	root      *os.Root
-	hostDir   string
 	guestPath string
+	readOnly  bool
 }
 
 type workspaceOptions struct {
 	guestPath string
+	mounts    []WorkspaceMount
 }
 
 // WorkspaceOption configures a shared workspace.
@@ -58,17 +65,45 @@ func WithGuestPath(guestPath string) WorkspaceOption {
 	}
 }
 
-// NewWorkspace opens an existing host directory for use by workspace tools.
+// WorkspaceMount grants access to an additional existing host directory.
+// GuestPath uses the same syntax as WithGuestPath. Set Writable to true to
+// grant writes through this mount; the zero value grants only reads.
+type WorkspaceMount struct {
+	HostDir   string
+	GuestPath string
+	Writable  bool
+}
+
+// WithMount adds a directory grant at a guest path that neither contains nor
+// is contained by any other guest mount. Call it once per additional grant.
+func WithMount(mount WorkspaceMount) WorkspaceOption {
+	return func(opts *workspaceOptions) {
+		opts.mounts = append(opts.mounts, mount)
+	}
+}
+
+// NewWorkspace opens the main host directory and any additional mounts for
+// use by workspace tools. All configured directories must already exist.
 // Close the workspace after all tools using it have stopped.
 func NewWorkspace(hostDir string, opts ...WorkspaceOption) (*Workspace, error) {
 	options := workspaceOptions{guestPath: defaultGuestPath}
 	for _, opt := range opts {
 		opt(&options)
 	}
-	guestPath := options.guestPath
-	if !path.IsAbs(guestPath) || guestPath == "/" || path.Clean(guestPath) != guestPath ||
-		strings.TrimSpace(guestPath) != guestPath || !validWorkspacePath(guestPath[1:]) {
-		return nil, fmt.Errorf("invalid workspace guest path %q", guestPath)
+	if err := validateGuestPath(options.guestPath); err != nil {
+		return nil, err
+	}
+	guestPaths := []string{options.guestPath}
+	for _, mount := range options.mounts {
+		if err := validateGuestPath(mount.GuestPath); err != nil {
+			return nil, err
+		}
+		for _, existing := range guestPaths {
+			if guestPathsOverlap(mount.GuestPath, existing) {
+				return nil, fmt.Errorf("workspace guest paths %q and %q overlap", mount.GuestPath, existing)
+			}
+		}
+		guestPaths = append(guestPaths, mount.GuestPath)
 	}
 	if hostDir == "" {
 		return nil, fmt.Errorf("workspace host directory is required")
@@ -81,13 +116,39 @@ func NewWorkspace(hostDir string, opts ...WorkspaceOption) (*Workspace, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open workspace host directory: %w", err)
 	}
-	return &Workspace{root: root, hostDir: hostDir, guestPath: guestPath}, nil
+	w := &Workspace{
+		workspaceMount: workspaceMount{root: root, guestPath: options.guestPath},
+		hostDir:        hostDir,
+	}
+	for _, mount := range options.mounts {
+		if mount.HostDir == "" {
+			return nil, errors.Join(fmt.Errorf("host directory for mount %q is required", mount.GuestPath), w.Close())
+		}
+		root, err := os.OpenRoot(mount.HostDir)
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("open host directory for mount %q: %w", mount.GuestPath, err), w.Close())
+		}
+		w.mounts = append(w.mounts, workspaceMount{root: root, guestPath: mount.GuestPath, readOnly: !mount.Writable})
+	}
+	return w, nil
 }
 
-// Close releases the directory handle. Tools using the grant can no longer
-// open files after it is closed.
+func validateGuestPath(guestPath string) error {
+	if !path.IsAbs(guestPath) || guestPath == "/" || path.Clean(guestPath) != guestPath ||
+		strings.TrimSpace(guestPath) != guestPath || !validWorkspacePath(guestPath[1:]) {
+		return fmt.Errorf("invalid workspace guest path %q", guestPath)
+	}
+	return nil
+}
+
+// Close releases all directory handles. Tools using the workspace can no
+// longer open files under any mount after it is closed.
 func (w *Workspace) Close() error {
-	return w.root.Close()
+	err := w.root.Close()
+	for _, mount := range w.mounts {
+		err = errors.Join(err, mount.root.Close())
+	}
+	return err
 }
 
 // ReadOnlyTools registers the workspace-backed find and read tools and
@@ -129,38 +190,62 @@ func (w *Workspace) pathDescription() string {
 	if w == nil || w.root == nil {
 		return ""
 	}
-	return fmt.Sprintf(" Use paths relative to the workspace or absolute paths under %q.", w.guestPath)
+	description := fmt.Sprintf(" Use paths relative to the workspace or absolute paths under %q.", w.guestPath)
+	for _, mount := range w.mounts {
+		access := "read-only"
+		if !mount.readOnly {
+			access = "read-write"
+		}
+		description += fmt.Sprintf(" Additional mount: %q (%s).", mount.guestPath, access)
+	}
+	return description
 }
 
-// resolve accepts guest paths only and returns a slash-separated path within
-// the grant. The rooted filesystem still checks symlinks during access.
-func (w *Workspace) resolve(name string) (string, error) {
+// resolve selects a grant and a slash-separated path relative to it. The
+// rooted filesystem still checks symlinks during access.
+func (w *Workspace) resolve(name string, write bool) (workspaceMount, string, error) {
 	if w == nil || w.root == nil {
-		return "", fmt.Errorf("workspace is not configured")
+		return workspaceMount{}, "", fmt.Errorf("workspace is not configured")
 	}
 	if name == "" {
-		return "", fs.ErrInvalid
-	}
-	if path.IsAbs(name) {
-		switch {
-		case name == w.guestPath:
-			return ".", nil
-		case strings.HasPrefix(name, w.guestPath+"/"):
-			name = name[len(w.guestPath)+1:]
-		default:
-			return "", fmt.Errorf("path is outside the workspace: %w", fs.ErrPermission)
-		}
+		return workspaceMount{}, "", fs.ErrInvalid
 	}
 	for component := range strings.SplitSeq(name, "/") {
 		if component == ".." {
-			return "", fmt.Errorf("parent directory components are not allowed: %w", fs.ErrPermission)
+			return workspaceMount{}, "", fmt.Errorf("parent directory components are not allowed: %w", fs.ErrPermission)
 		}
 	}
-	rel := path.Clean("./" + name)
-	if !validWorkspacePath(rel) {
-		return "", fs.ErrInvalid
+	name = path.Clean(name)
+	if name != "/" && !validWorkspacePath(strings.TrimPrefix(name, "/")) {
+		return workspaceMount{}, "", fs.ErrInvalid
 	}
-	return rel, nil
+	if !path.IsAbs(name) {
+		return w.workspaceMount, name, nil
+	}
+
+	if rel, ok := guestMountRelative(w.guestPath, name); ok {
+		return w.workspaceMount, rel, nil
+	}
+	for _, mount := range w.mounts {
+		if rel, ok := guestMountRelative(mount.guestPath, name); ok {
+			if write && mount.readOnly {
+				return workspaceMount{}, "", fmt.Errorf("mount %q is read-only: %w", mount.guestPath, fs.ErrPermission)
+			}
+			return mount, rel, nil
+		}
+	}
+	return workspaceMount{}, "", fmt.Errorf("path is outside the workspace mounts: %w", fs.ErrPermission)
+}
+
+func guestMountRelative(mount, name string) (string, bool) {
+	if mount == name {
+		return ".", true
+	}
+	return strings.CutPrefix(name, mount+"/")
+}
+
+func guestPathsOverlap(a, b string) bool {
+	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 
 func validWorkspacePath(name string) bool {

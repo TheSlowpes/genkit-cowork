@@ -27,6 +27,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,10 +56,11 @@ var (
 )
 
 type confinedBashOperator struct {
-	workspace string
-	mount     string
-	root      *os.Root
-	shellOpts []gbash.Option
+	workspace   string
+	mount       string
+	root        *os.Root
+	shellOpts   []gbash.Option
+	description string
 }
 
 // NewConfinedBashOperator grants a Bash operator read and write access to a
@@ -84,8 +86,8 @@ func NewConfinedBashOperator(workspace string) (BashOperator, error) {
 	return operator, err
 }
 
-// NewConfinedBashOperator creates a read-write Bash operator that uses this
-// workspace's directory and guest path. Register it with WithCustomBashOperator.
+// NewConfinedBashOperator creates a Bash operator that uses this workspace's
+// main directory and any additional mounts. Register it with WithCustomBashOperator.
 // Pass an empty cwd to NewBashTool to start at the workspace root, or pass an
 // existing host directory within the grant. Keep the workspace open while
 // the operator is in use. Mounts that overlap the interpreter's own paths
@@ -94,12 +96,9 @@ func (w *Workspace) NewConfinedBashOperator() (BashOperator, error) {
 	if w == nil || w.root == nil {
 		return nil, fmt.Errorf("workspace is not configured")
 	}
-	// Bootstrap paths for the interpreter itself must stay in memory.
-	for _, reserved := range []string{"/bin", "/usr/bin", "/home/agent", "/tmp", "/dev"} {
-		if w.guestPath == reserved || strings.HasPrefix(w.guestPath, reserved+"/") ||
-			strings.HasPrefix(reserved, w.guestPath+"/") {
-			return nil, fmt.Errorf("workspace guest path %q overlaps confined Bash path %q", w.guestPath, reserved)
-		}
+	mounts, err := w.bashMounts()
+	if err != nil {
+		return nil, err
 	}
 
 	// Use an allowlist. The upstream default includes commands like help,
@@ -126,27 +125,28 @@ func (w *Workspace) NewConfinedBashOperator() (BashOperator, error) {
 		}),
 		gbash.WithFileSystem(gbash.MountableFileSystem(gbash.MountableFileSystemOptions{
 			WorkingDir: w.guestPath,
-			Mounts: []gbfs.MountConfig{{
-				MountPoint: w.guestPath,
-				Factory: gbfs.FactoryFunc(func(context.Context) (gbfs.FileSystem, error) {
-					return bashWorkspace{root: w.root}, nil
-				}),
-			}},
+			Mounts:     mounts,
 		})),
 	}
-	return &confinedBashOperator{workspace: w.hostDir, mount: w.guestPath, root: w.root, shellOpts: shellOpts}, nil
+	return &confinedBashOperator{
+		workspace:   w.hostDir,
+		mount:       w.guestPath,
+		root:        w.root,
+		shellOpts:   shellOpts,
+		description: strings.TrimSpace(w.pathDescription()),
+	}, nil
 }
 
 func (o *confinedBashOperator) bashToolDescription() string {
-	return fmt.Sprintf("The disk workspace is mounted at %s. "+
+	return fmt.Sprintf("%s "+
 		"Execution stops after %d seconds, %d interpreter steps, or %s of combined output. "+
 		"A positive timeout can shorten the time limit. "+
 		"If a complete transcript was retained, use workspace read with fullOutputPath. ",
-		o.mount, int(confinedBashTimeout/time.Second), confinedBashStepLimit, FormatSize(confinedBashOutputLimit))
+		o.description, int(confinedBashTimeout/time.Second), confinedBashStepLimit, FormatSize(confinedBashOutputLimit))
 }
 
-// retainBashTranscript stores the transcript directly in the granted directory.
-// An exclusive create prevents overwriting an existing file.
+// retainBashTranscript always writes at the main workspace root, regardless
+// of the script's working directory. Exclusive creation prevents overwrites.
 func (o *confinedBashOperator) retainBashTranscript(output string) (string, error) {
 	name := ".cowork-bash-" + rand.Text() + ".log"
 	file, err := o.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -159,6 +159,25 @@ func (o *confinedBashOperator) retainBashTranscript(output string) (string, erro
 		return "", err
 	}
 	return path.Join(o.mount, name), nil
+}
+
+func (w *Workspace) bashMounts() ([]gbfs.MountConfig, error) {
+	mounts := make([]gbfs.MountConfig, 0, len(w.mounts)+1)
+	for _, mount := range slices.Concat([]workspaceMount{w.workspaceMount}, w.mounts) {
+		// Bootstrap paths for the interpreter itself must stay in memory.
+		for _, reserved := range []string{"/bin", "/usr/bin", "/home/agent", "/tmp", "/dev"} {
+			if guestPathsOverlap(mount.guestPath, reserved) {
+				return nil, fmt.Errorf("workspace guest path %q overlaps confined Bash path %q", mount.guestPath, reserved)
+			}
+		}
+		mounts = append(mounts, gbfs.MountConfig{
+			MountPoint: mount.guestPath,
+			Factory: gbfs.FactoryFunc(func(context.Context) (gbfs.FileSystem, error) {
+				return bashWorkspace{root: mount.root, readOnly: mount.readOnly}, nil
+			}),
+		})
+	}
+	return mounts, nil
 }
 
 // Exec runs a script within the workspace. cwd uses host path syntax, as it

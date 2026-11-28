@@ -16,11 +16,12 @@
 
 // Package tools provides pluggable Genkit tool implementations for agent
 // capabilities, including bash, find, read, edit, and write operations.
-// FilesystemTools registers all five against a shared Workspace.
-// ReadOnlyTools registers only find and read against that grant.
+// FilesystemTools registers all five against a shared Workspace and its
+// directory mounts. ReadOnlyTools registers only find and read.
 //
 // Bash uses the host shell by default and accepts an opt-in confined operator
-// bound to a caller-granted disk directory on Linux, macOS, and Windows.
+// bound to caller-granted directories on Linux, macOS, and Windows.
 // The confined operator enforces execution limits and can retain complete
-// transcripts in the workspace.
+// transcripts at the main workspace root.
+// Only the built-in host Bash tool saves full output to host temporary files.
 package tools

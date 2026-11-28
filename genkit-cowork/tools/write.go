@@ -80,17 +80,16 @@ func NewWriteTool(g *genkit.Genkit, cwd string, opts ...WriteToolOption) ai.Tool
 	})
 }
 
-// NewWorkspaceWriteTool registers the write tool for creating or overwriting
-// files in the workspace. It accepts relative paths and absolute paths under
-// the guest mount, and creates parent directories within the workspace.
+// NewWorkspaceWriteTool registers write for creating or overwriting files in
+// writable mounts. It accepts workspace-relative and guest absolute paths.
 func NewWorkspaceWriteTool(g *genkit.Genkit, workspace *Workspace) ai.Tool {
 	return defineWriteTool(g, workspace.pathDescription(), func(ctx *ai.ToolContext, input WriteToolInput) (string, error) {
-		name, err := workspace.resolve(input.Path)
+		mount, name, err := workspace.resolve(input.Path, true)
 		if err != nil {
 			return "", fmt.Errorf("cannot write file: %w", err)
 		}
-		operator := workspaceFileOperator{root: workspace.root, create: true}
-		return writeFile(ctx, input, name, path.Join(workspace.guestPath, name), operator)
+		operator := workspaceFileOperator{root: mount.root, create: true}
+		return writeFile(ctx, input, name, path.Join(mount.guestPath, name), operator)
 	})
 }
 

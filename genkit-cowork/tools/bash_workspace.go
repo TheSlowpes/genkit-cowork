@@ -32,11 +32,11 @@ import (
 	gbfs "github.com/ewhauser/gbash/fs"
 )
 
-// bashWorkspace adapts gbash's mount-relative paths to the directory handle
-// held by the operator. gbash's path-backed factory reopens the host directory
-// by name. Here both new sessions and filesystem operations use the same root.
+// bashWorkspace adapts gbash's mount-relative paths to an open directory
+// handle and enforces the mount's access. Each session uses the same root.
 type bashWorkspace struct {
-	root *os.Root
+	root     *os.Root
+	readOnly bool
 }
 
 func (w bashWorkspace) Open(ctx context.Context, name string) (gbfs.File, error) {
@@ -44,6 +44,9 @@ func (w bashWorkspace) Open(ctx context.Context, name string) (gbfs.File, error)
 }
 
 func (w bashWorkspace) OpenFile(ctx context.Context, name string, flags int, mode fs.FileMode) (gbfs.File, error) {
+	if w.readOnly && flags&(os.O_WRONLY|os.O_RDWR|os.O_APPEND|os.O_CREATE|os.O_TRUNC) != 0 {
+		return nil, fs.ErrPermission
+	}
 	file, info, err := w.openFile(ctx, name, flags, mode)
 	if err != nil {
 		return nil, err
@@ -203,6 +206,9 @@ func (w bashWorkspace) Realpath(ctx context.Context, name string) (string, error
 }
 
 func (w bashWorkspace) Symlink(_ context.Context, target, name string) error {
+	if w.readOnly {
+		return fs.ErrPermission
+	}
 	if path.IsAbs(filepath.ToSlash(target)) || filepath.VolumeName(target) != "" {
 		return fs.ErrPermission
 	}
@@ -214,6 +220,9 @@ func (w bashWorkspace) Symlink(_ context.Context, target, name string) error {
 }
 
 func (w bashWorkspace) Link(_ context.Context, oldName, newName string) error {
+	if w.readOnly {
+		return fs.ErrPermission
+	}
 	oldRel, err := bashWorkspacePath(oldName)
 	if err != nil {
 		return err
@@ -230,6 +239,9 @@ func (w bashWorkspace) Chown(context.Context, string, uint32, uint32, bool) erro
 }
 
 func (w bashWorkspace) MkdirAll(_ context.Context, name string, mode fs.FileMode) error {
+	if w.readOnly {
+		return fs.ErrPermission
+	}
 	rel, err := bashWorkspacePath(name)
 	if err != nil {
 		return err
@@ -238,6 +250,9 @@ func (w bashWorkspace) MkdirAll(_ context.Context, name string, mode fs.FileMode
 }
 
 func (w bashWorkspace) Remove(_ context.Context, name string, recursive bool) error {
+	if w.readOnly {
+		return fs.ErrPermission
+	}
 	rel, err := bashWorkspacePath(name)
 	if err != nil {
 		return err
@@ -249,6 +264,9 @@ func (w bashWorkspace) Remove(_ context.Context, name string, recursive bool) er
 }
 
 func (w bashWorkspace) Rename(_ context.Context, oldName, newName string) error {
+	if w.readOnly {
+		return fs.ErrPermission
+	}
 	oldRel, err := bashWorkspacePath(oldName)
 	if err != nil {
 		return err

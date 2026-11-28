@@ -31,6 +31,9 @@ import (
 const bashWorkspaceOpenFlags = unix.O_NONBLOCK
 
 func (w bashWorkspace) Chmod(ctx context.Context, name string, mode fs.FileMode) error {
+	if w.readOnly {
+		return fs.ErrPermission
+	}
 	file, _, err := w.openFile(ctx, name, os.O_RDONLY, 0)
 	if err != nil {
 		return err
@@ -41,6 +44,9 @@ func (w bashWorkspace) Chmod(ctx context.Context, name string, mode fs.FileMode)
 }
 
 func (w bashWorkspace) Chtimes(ctx context.Context, name string, atime, mtime time.Time) error {
+	if w.readOnly {
+		return fs.ErrPermission
+	}
 	// Require a readable descriptor so the type check and update apply to
 	// the same file. Do not fall back to updating by path.
 	file, _, err := w.openFile(ctx, name, os.O_RDONLY, 0)
@@ -58,6 +64,9 @@ func (w bashWorkspace) Chtimes(ctx context.Context, name string, atime, mtime ti
 func (w bashWorkspace) Lchtimes(ctx context.Context, name string, atime, mtime time.Time) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if w.readOnly {
+		return fs.ErrPermission
 	}
 	base := path.Base(name)
 	if base == "/" || base == "." || base == ".." {
