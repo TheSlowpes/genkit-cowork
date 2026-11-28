@@ -100,6 +100,9 @@ with `NewConfinedBashOperator(hostDir)` and pass it with `WithCustomBashOperator
 
 Confined Bash scripts start at the guest mount and changes there persist on
 disk. Use Bash syntax and slash-separated guest paths on every platform.
+Subshells such as `(cd /project && cat notes.txt)` run in the same interpreter.
+The separate `bash` command is unavailable. Use `source ./script.sh` to run a
+workspace script in the current shell.
 The working directory, variables, functions, and virtual files are fresh on
 each call. A spawn hook can select an existing subdirectory using a host path
 under the original configured path. The interpreter supplies virtual
@@ -118,7 +121,7 @@ operators, including wrappers around confined Bash, manage their own retention.
 
 The compatibility tests cover `set -e`, aliases with `shopt -s expand_aliases`,
 and the workflow suggested by `read`, `sed -n '2p' file | head -c 80`. Run them
-with `task test:tools`. The command registry includes `bash`, `cat`, `cp`,
+with `task test:tools`. The command registry includes `cat`, `cp`,
 `env`, `find`, `grep`, `head`, `ls`, `mkdir`, `mv`, `printenv`, `pwd`, `rm`,
 `sed`, `sort`, `tail`, `touch`, `tr`, `uniq`, and `wc`, alongside shell builtins.
 The tests cover the workflows above rather than every flag. The interpreter
@@ -144,12 +147,13 @@ published. The candidate runs inside a trusted application process.
 
 Confined Bash stops cooperatively on caller cancellation or deadline. Each
 call is limited to 30 seconds, 5,000 interpreter statement steps, and 1 MiB of
-combined stdout and stderr in the order they reach the capture. Nested shells
-share the statement budget. gbash can buffer a nested shell's output until it
-returns, so that shell may finish before the output limit takes effect.
+combined stdout and stderr in the order they reach the capture. Subshells,
+functions, `eval`, and sourced scripts share the call's statement budget.
 The output limit applies to the captured streams; files written by the script
-are separate. A positive `timeout` in seconds can shorten the 30-second limit.
-Zero or a negative value expires before execution.
+are separate. gbash buffers some output from commands run via `env` or
+`find -exec`; the limit applies when that output reaches the capture.
+A positive `timeout` in seconds can shorten the 30-second limit. Zero or a
+negative value expires before execution.
 
 When execution stops early, `content` contains the available tail,
 `outputIncomplete` is `true`, and `stopReason` is `timeout`, `canceled`,
@@ -206,8 +210,8 @@ Confined Bash also reserves `/bin`, `/usr/bin`, `/home/agent`, `/tmp`, and
 host directories for read-only data: a writable grant that includes the same
 files still permits writes through that grant.
 
-For example, `cd /reference/notes && bash -c 'cat guide.txt'` reads a file from
-an existing subdirectory in a read-only mount.
+For example, `(cd /reference/notes && cat guide.txt)` reads a file from an
+existing subdirectory in a read-only mount.
 
 ### 3. Set up message handling
 

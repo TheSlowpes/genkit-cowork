@@ -71,9 +71,9 @@ type confinedBashOperator struct {
 //
 // Scripts see the grant at the default guest mount, /workspace. Each call
 // starts a fresh shell with virtual environment defaults and any explicit
-// overrides. The operator executes only shell builtins and selected Go
-// commands, with no network client or host process execution. It runs in
-// process in trusted applications.
+// overrides. It supports Bash syntax, including subshells, and selected Go
+// commands. The separate bash command, host processes, and network access are
+// unavailable. The operator runs in process in trusted applications.
 func NewConfinedBashOperator(workspace string) (BashOperator, error) {
 	grant, err := NewWorkspace(workspace)
 	if err != nil {
@@ -105,7 +105,7 @@ func (w *Workspace) NewConfinedBashOperator() (BashOperator, error) {
 	// whose conformance mode consults a host environment variable.
 	defaults := gbash.DefaultRegistry()
 	registry := commands.NewRegistry()
-	for _, name := range strings.Fields("bash cat cp env find grep head ls mkdir mv printenv pwd rm sed sort tail touch tr uniq wc") {
+	for _, name := range strings.Fields("cat cp env find grep head ls mkdir mv printenv pwd rm sed sort tail touch tr uniq wc") {
 		cmd, ok := defaults.Lookup(name)
 		if !ok {
 			return nil, fmt.Errorf("confined bash command %q is unavailable", name)
@@ -120,7 +120,7 @@ func (w *Workspace) NewConfinedBashOperator() (BashOperator, error) {
 	shellOpts := []gbash.Option{
 		gbash.WithRegistry(registry),
 		gbash.WithLimitOverrides(policy.Limits{
-			// gbash can buffer a nested shell's output before forwarding it.
+			// gbash can buffer output from commands run via env or find.
 			// Preserve the first excess byte so the outer capture detects overflow.
 			MaxStdoutBytes: confinedBashOutputLimit + 1,
 			MaxStderrBytes: confinedBashOutputLimit + 1,
@@ -141,6 +141,7 @@ func (w *Workspace) NewConfinedBashOperator() (BashOperator, error) {
 
 func (o *confinedBashOperator) bashToolDescription() string {
 	return fmt.Sprintf("%s "+
+		"Bash syntax and subshells are supported; the separate bash command is unavailable. "+
 		"Execution stops after %d seconds, %d interpreter steps, or %s of combined output. "+
 		"A positive timeout can shorten the time limit. "+
 		"If a complete transcript was retained, use workspace read with fullOutputPath. ",
@@ -259,8 +260,8 @@ func (o *confinedBashOperator) Exec(ctx context.Context, cmd, cwd string, timeou
 			stopExecution(bashSelect)
 		}
 	})
-	// gbash reuses the session's observer for child shells. Give each tool
-	// call its own counter and stop cause.
+	// gbash's in-process subshells inherit the observer. Give each tool call
+	// its own counter and stop cause.
 	shell, err := gbash.New(append([]gbash.Option{gbash.WithAnalysisObserver(observer)}, o.shellOpts...)...)
 	if err != nil {
 		return "", -1, fmt.Errorf("initialize confined bash: %w", err)
