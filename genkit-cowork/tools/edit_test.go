@@ -37,24 +37,24 @@ func (m *editOpMock) WriteFile(ctx context.Context, absolutePath, content string
 
 func (m *editOpMock) Access(ctx context.Context, absolutePath string) error { return nil }
 
-func TestPerformEdit_ExactMatch(t *testing.T) {
+func TestEditFile_ExactMatch(t *testing.T) {
 	m := &editOpMock{content: "hello world"}
-	out, err := performEdit(context.Background(), EditToolInput{Path: "x", OldText: "world", NewText: "friend"}, "/tmp", &editToolOptions{operator: m})
+	out, err := editFile(t.Context(), EditToolInput{Path: "x", OldText: "world", NewText: "friend"}, "x", m)
 	if err != nil {
-		t.Fatalf("performEdit() error = %v", err)
+		t.Fatalf("editFile() error = %v", err)
 	}
 	if out.Content == "" {
-		t.Fatal("performEdit() output content is empty")
+		t.Fatal("editFile() output content is empty")
 	}
 	if m.written != "hello friend" {
-		t.Fatalf("performEdit() wrote %q, want %q", m.written, "hello friend")
+		t.Fatalf("editFile() wrote %q, want %q", m.written, "hello friend")
 	}
 }
 
-func TestPerformEdit_MultipleMatchesRejected(t *testing.T) {
+func TestEditFile_MultipleMatchesRejected(t *testing.T) {
 	m := &editOpMock{content: "x y x"}
-	_, err := performEdit(context.Background(), EditToolInput{Path: "x", OldText: "x", NewText: "z"}, "/tmp", &editToolOptions{operator: m})
+	_, err := editFile(t.Context(), EditToolInput{Path: "x", OldText: "x", NewText: "z"}, "x", m)
 	if err == nil {
-		t.Fatal("performEdit() error = nil, want non-nil")
+		t.Fatal("editFile() error = nil, want non-nil")
 	}
 }

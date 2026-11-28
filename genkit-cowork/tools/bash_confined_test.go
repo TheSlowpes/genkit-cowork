@@ -32,6 +32,8 @@ import (
 
 	gbfs "github.com/ewhauser/gbash/fs"
 	"github.com/firebase/genkit/go/genkit"
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 )
 
 func TestConfinedBashWorkflows(t *testing.T) {
@@ -85,8 +87,8 @@ func testConfinedBashWorkflows(t *testing.T, workspace string) {
 		t.Fatal("NewBashTool did not register the bash tool")
 	}
 	def := tool.Definition()
-	assertBashSchemaFields(t, def.InputSchema, map[string]string{"command": "string", "timeout": "integer"})
-	assertBashSchemaFields(t, def.OutputSchema, map[string]string{
+	assertBashSchema(t, def.InputSchema, []any{"command"}, map[string]string{"command": "string", "timeout": "integer"})
+	assertBashSchema(t, def.OutputSchema, []any{"content", "exitCode"}, map[string]string{
 		"content": "string", "exitCode": "integer", "fullOutputPath": "string",
 		"outputIncomplete": "boolean", "stopReason": "string",
 	})
@@ -95,7 +97,7 @@ shopt -s expand_aliases
 alias print='printf "%s\n"'
 print "$(pwd)"
 sed -n '2p' /workspace/input.txt | head -c 3 > output.txt
-mkdir subdir
+mkdir -p subdir/nested
 cd subdir
 export SHELL_CALL_ONLY=first
 example_function() { :; }
@@ -139,17 +141,56 @@ cat output.txt
 	}
 }
 
-func assertBashSchemaFields(t *testing.T, schema map[string]any, want map[string]string) {
+func assertBashSchema(t *testing.T, schema map[string]any, required []any, wantFields map[string]string) {
 	t.Helper()
-	properties, ok := schema["properties"].(map[string]any)
-	if !ok || len(properties) != len(want) {
-		t.Fatalf("Bash schema properties = %v, want %v", schema["properties"], want)
+	if diff := cmp.Diff(required, schema["required"], cmpopts.SortSlices(func(a, b any) bool {
+		return a.(string) < b.(string)
+	})); diff != "" {
+		t.Errorf("Bash schema required fields (-want +got):\n%s", diff)
 	}
-	for name, typ := range want {
-		field, _ := properties[name].(map[string]any)
-		if field["type"] != typ {
-			t.Errorf("Bash schema type for %q = %v, want %q", name, field["type"], typ)
+	properties, ok := schema["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("Bash schema properties = %v, want an object", schema["properties"])
+	}
+	gotFields := make(map[string]string, len(properties))
+	for name, property := range properties {
+		field, _ := property.(map[string]any)
+		gotFields[name], _ = field["type"].(string)
+	}
+	if diff := cmp.Diff(wantFields, gotFields); diff != "" {
+		t.Errorf("Bash schema property types (-want +got):\n%s", diff)
+	}
+}
+
+func TestBashWorkspaceCanceledOperations(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "original"), "keep")
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	workspace := bashWorkspace{root: root}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, statErr := workspace.Stat(ctx, "original")
+	_, lstatErr := workspace.Lstat(ctx, "original")
+	_, readLinkErr := workspace.Readlink(ctx, "missing")
+	for name, err := range map[string]error{
+		"Stat": statErr, "Lstat": lstatErr, "Readlink": readLinkErr,
+		"Symlink":          workspace.Symlink(ctx, "original", "symlink"),
+		"Link":             workspace.Link(ctx, "original", "link"),
+		"Remove":           workspace.Remove(ctx, "original", false),
+		"Remove recursive": workspace.Remove(ctx, "original", true),
+		"Rename":           workspace.Rename(ctx, "original", "renamed"),
+	} {
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("%s with canceled context = %v, want context.Canceled", name, err)
 		}
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 || entries[0].Name() != "original" {
+		t.Fatalf("workspace after canceled operations = %v, %v; want only original", entries, err)
 	}
 }
 

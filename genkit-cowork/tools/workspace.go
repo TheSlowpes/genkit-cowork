@@ -253,6 +253,46 @@ func validWorkspacePath(name string) bool {
 	return fs.ValidPath(name) && !strings.ContainsAny(name, "\\:\x00")
 }
 
+// readWorkspaceDir opens only a directory and captures entry metadata through
+// that handle. DirEntry.Info from os.File.ReadDir could stat by pathname later.
+func readWorkspaceDir(ctx context.Context, root *os.Root, name string, sorted bool) ([]fs.DirEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dir, err := root.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	file, err := dir.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	names, err := file.Readdirnames(-1)
+	if err != nil {
+		return nil, err
+	}
+	if sorted {
+		slices.Sort(names)
+	}
+	entries := make([]fs.DirEntry, 0, len(names))
+	for _, entry := range names {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		info, err := dir.Lstat(entry)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, fs.FileInfoToDirEntry(info))
+	}
+	return entries, nil
+}
+
 func readWorkspaceFile(ctx context.Context, root *os.Root, name string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

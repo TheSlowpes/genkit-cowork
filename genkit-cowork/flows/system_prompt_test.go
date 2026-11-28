@@ -108,11 +108,19 @@ func TestBuildSystemPrompt_SelectedToolsDriveGuidelines(t *testing.T) {
 // --- Tests: Guidelines auto-generation ---
 
 func TestBuildSystemPrompt_GuidelinesIncludeBashWhenBashSelected(t *testing.T) {
+	const toolDescriptionGuideline = "Check the bash tool description for available commands and workspace paths"
 	text := invokePromptFn(t, SystemPromptOptions{
 		SelectedTools: []string{"bash"},
 	})
 	if !strings.Contains(text, "Use bash for command execution and shell pipelines") {
 		t.Error("expected bash guideline when bash tool is selected")
+	}
+	if !strings.Contains(text, toolDescriptionGuideline) {
+		t.Errorf("expected %q when bash tool is selected", toolDescriptionGuideline)
+	}
+	text = invokePromptFn(t, SystemPromptOptions{SelectedTools: []string{"find", "read"}})
+	if strings.Contains(text, toolDescriptionGuideline) {
+		t.Errorf("did not expect %q without the bash tool", toolDescriptionGuideline)
 	}
 }
 

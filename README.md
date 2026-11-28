@@ -90,7 +90,11 @@ For individual registration, use `NewWorkspaceBashTool`, `NewWorkspaceFindTool`,
 Each uses the supplied workspace. The file tools accept relative paths and
 guest absolute paths and reject `..` components. `find` returns paths relative
 to its search directory and identifies that directory by its guest path.
-Its `.gitignore` can be a relative symlink to another file in the workspace.
+The workspace file tools may follow a relative symlink when its target stays
+inside the same mount. `find` does not walk through symlink entries but can
+read a `.gitignore` that links to another file in the same mount. Bash rejects
+symlink traversal even for targets inside the mount, so use the underlying
+path when passing a linked file from a workspace file tool to Bash.
 Retargeting the host symlink used to configure the workspace does not change
 the grant. On Linux and macOS, the grant stays bound to the directory if it
 is renamed. On Windows, the open handle prevents renaming the directory.
@@ -101,10 +105,11 @@ including transcript paths.
 #### Bash default and host migration
 
 `NewBashTool(g, cwd)` now grants `cwd` to confined Bash at `/workspace`.
-The `bash` tool name and input and output fields are unchanged. This is a
-breaking behavior change for scripts that relied on the host shell. To keep
-running host binaries such as `git` and `go`, or Windows `.cmd` scripts, register
-the legacy operator explicitly:
+The `bash` tool name and input fields are unchanged. The result keeps
+`content`, `exitCode`, and optional `fullOutputPath`. It adds optional
+`outputIncomplete` and `stopReason`. This is a breaking behavior change for
+scripts that relied on the host shell. To keep running host binaries such as
+`git` and `go`, or Windows `.cmd` scripts, register the legacy operator explicitly:
 
 ```go
 bashTool := tools.NewBashTool(g, cwd,
@@ -116,9 +121,16 @@ The host operator uses Bash on Linux and macOS and CMD on Windows. For example,
 run `git status` on the host or `.\build.cmd` on Windows. It keeps the host
 working directory and environment behavior and saves truncated output to a host
 temp file. Its spawn hook starts with the host shell environment, including the
-legacy PATH setup. Hooks for confined and other custom operators start with
-an empty environment. A wrapper around the host operator does not opt in to
-the legacy hook environment or host transcripts.
+legacy PATH setup.
+
+If you use a custom `BashOperator`, including a wrapper around the host
+operator, the spawn hook now starts with an empty environment. Set `spawn.Env`
+to the `NAME=value` entries your operator needs and manage any transcript
+retention in your implementation. If you need the legacy hook environment
+and automatic `fullOutputPath` for host transcripts, pass
+`NewHostBashOperator()` directly as shown above. A wrapper that forwards to the
+host operator still executes the host shell. Pass an explicit environment if
+the process should use something other than its normal inherited environment.
 
 The standalone confined tool opens `cwd` at registration and retains the
 grant for the tool's lifetime. Use `NewWorkspace` and `NewWorkspaceBashTool`
@@ -145,15 +157,18 @@ and `wc`, alongside shell builtins. There are no shell `bash`, `env`, or
 `find` commands. Use `printenv NAME` to inspect a variable and the separate
 `find` tool to discover files.
 
-`task test:tools` exercises the prefix `set -e`, aliases enabled with
-`shopt -s expand_aliases`, and the `read` workflow
-`sed -n '2p' file | head -c 80`. It also covers `sed -i`, `mkdir -p`,
-`touch -d`, and `cp --preserve=mode`. Other flags may differ from host
-utilities. The interpreter
-keeps gbash's default policy of denying symlink traversal, including through
-relative links inside the workspace and directory junctions on Windows. The
-disk mount rejects opening special files such as named pipes or devices.
-Grant a directory whose contents and nested mounts you trust.
+`task test:tools` checks this supported subset:
+
+| Workflow | Commands and flags |
+| --- | --- |
+| Shell setup | `set -e`, `shopt -s expand_aliases`, `alias`, `printf`, `cd`, subshells, `source`, `pwd`, and `printenv NAME` |
+| Read and count | `cat file`, `sed -n '2p' file \| head -c 80`, and `cat file \| wc -c` |
+| Change workspace files | `mkdir -p dir/subdir`, `sed -i 's/old/new/' file`, `mv old new`, `rm file`, `touch file`, `touch -d "2001-02-03 04:05:06 UTC" file`, and `cp --preserve=mode source dest` |
+
+Other command forms and flags are best effort. Bash cannot traverse
+directory junctions on Windows. The disk mount rejects opening special
+files such as named pipes or devices. Grant a directory whose contents and
+nested mounts you trust.
 
 The 10 MiB limit on opening regular files for reading does not apply to `touch`.
 On Linux and macOS, `touch` and `cp --preserve=mode` require a readable file
@@ -174,8 +189,13 @@ Confined Bash stops cooperatively on caller cancellation or deadline. Each
 call is limited to 30 seconds, 5,000 interpreter statement steps, and 1 MiB of
 combined stdout and stderr in the order they reach the capture. Subshells,
 functions, `eval`, and sourced scripts share the call's statement budget.
-The output limit applies to the captured streams; files written by the script
-are separate.
+The 1 MiB limit counts only bytes emitted to the tool's stdout and stderr
+capture. Data flowing inside a pipeline or command substitution and data
+redirected to files do not count toward that limit. The pinned interpreter
+has separate limits, including 8 MiB for its file-size checks and bounded
+input helpers, 32 MiB per shell variable and per command substitution buffer,
+256 MiB total across shell variables, and a substitution depth of 50.
+These limits do not impose a single memory or intermediate output cap.
 A positive `timeout` in seconds can shorten the 30-second limit. Zero or a
 negative value expires before execution.
 
@@ -192,7 +212,8 @@ to save the transcript as `.cowork-bash-<id>.log` at the main workspace
 root, regardless of the script's working directory. The file persists
 across calls and restarts. Each transcript is at most 1 MiB;
 the application or workspace owner is responsible for deleting old transcripts.
-If the file cannot be saved, the preview still returns without a path.
+If retention is canceled or the file cannot be saved, the preview still
+returns without a path.
 Preview truncation alone does not set `outputIncomplete`.
 
 Pass `fullOutputPath` to workspace `read`, using the same workspace

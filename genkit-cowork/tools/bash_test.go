@@ -29,7 +29,7 @@ import (
 )
 
 func TestProcessBashOutput_NoOutput(t *testing.T) {
-	out := processBashOutput("", 0, nil)
+	out := processBashOutput(t.Context(), "", 0, nil)
 	if out.Content != "(no output)" {
 		t.Fatalf("processBashOutput().Content = %q, want %q", out.Content, "(no output)")
 	}
@@ -43,7 +43,7 @@ func TestProcessBashOutput_Truncates(t *testing.T) {
 		}
 		long += "line"
 	}
-	out := processBashOutput(long, 0, saveTempOutput)
+	out := processBashOutput(t.Context(), long, 0, saveTempOutput)
 	if out.FullOutputPath == "" {
 		t.Fatal("processBashOutput().FullOutputPath is empty, want temp file path")
 	}

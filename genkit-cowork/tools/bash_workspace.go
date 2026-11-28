@@ -20,7 +20,6 @@ package tools
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -88,7 +87,10 @@ func (w bashWorkspace) openFile(ctx context.Context, name string, flags int, mod
 	return file, info, nil
 }
 
-func (w bashWorkspace) Stat(_ context.Context, name string) (fs.FileInfo, error) {
+func (w bashWorkspace) Stat(ctx context.Context, name string) (fs.FileInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	rel, err := bashWorkspacePath(name)
 	if err != nil {
 		return nil, err
@@ -96,7 +98,10 @@ func (w bashWorkspace) Stat(_ context.Context, name string) (fs.FileInfo, error)
 	return bashGuestInfo(w.root.Stat(rel))
 }
 
-func (w bashWorkspace) Lstat(_ context.Context, name string) (fs.FileInfo, error) {
+func (w bashWorkspace) Lstat(ctx context.Context, name string) (fs.FileInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	rel, err := bashWorkspacePath(name)
 	if err != nil {
 		return nil, err
@@ -149,40 +154,27 @@ func (w bashWorkspace) ReadDir(ctx context.Context, name string) ([]fs.DirEntry,
 	if err != nil {
 		return nil, err
 	}
-	dir, err := w.root.OpenRoot(rel)
-	if err != nil {
-		return nil, err
-	}
-	defer dir.Close()
-	file, err := dir.Open(".")
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	names, err := file.Readdirnames(-1)
+	entries, err := readWorkspaceDir(ctx, w.root, rel, false)
 	if err != nil {
 		return nil, bashWorkspaceFileError(err)
 	}
-	entries := make([]fs.DirEntry, 0, len(names))
-	for _, name := range names {
+	for i, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		// DirEntry.Info from os.File.ReadDir can stat by pathname later.
-		// Capture metadata through the opened directory instead.
-		info, err := bashGuestInfo(dir.Lstat(name))
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
+		info, err := bashGuestInfo(entry.Info())
 		if err != nil {
 			return nil, err
 		}
-		entries = append(entries, fs.FileInfoToDirEntry(info))
+		entries[i] = fs.FileInfoToDirEntry(info)
 	}
 	return entries, nil
 }
 
-func (w bashWorkspace) Readlink(_ context.Context, name string) (string, error) {
+func (w bashWorkspace) Readlink(ctx context.Context, name string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	rel, err := bashWorkspacePath(name)
 	if err != nil {
 		return "", err
@@ -245,7 +237,10 @@ func (w bashWorkspace) Realpath(ctx context.Context, name string) (string, error
 	return resolved, nil
 }
 
-func (w bashWorkspace) Symlink(_ context.Context, target, name string) error {
+func (w bashWorkspace) Symlink(ctx context.Context, target, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if w.readOnly {
 		return fs.ErrPermission
 	}
@@ -259,7 +254,10 @@ func (w bashWorkspace) Symlink(_ context.Context, target, name string) error {
 	return w.root.Symlink(filepath.FromSlash(target), rel)
 }
 
-func (w bashWorkspace) Link(_ context.Context, oldName, newName string) error {
+func (w bashWorkspace) Link(ctx context.Context, oldName, newName string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if w.readOnly {
 		return fs.ErrPermission
 	}
@@ -297,7 +295,10 @@ func (w bashWorkspace) MkdirAll(ctx context.Context, name string, mode fs.FileMo
 	return w.root.MkdirAll(rel, mode.Perm())
 }
 
-func (w bashWorkspace) Remove(_ context.Context, name string, recursive bool) error {
+func (w bashWorkspace) Remove(ctx context.Context, name string, recursive bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if w.readOnly {
 		return fs.ErrPermission
 	}
@@ -306,12 +307,17 @@ func (w bashWorkspace) Remove(_ context.Context, name string, recursive bool) er
 		return err
 	}
 	if recursive {
+		// os.Root handles the recursive walk without following the entries
+		// it deletes. Once started, RemoveAll cannot take a context.
 		return w.root.RemoveAll(rel)
 	}
 	return w.root.Remove(rel)
 }
 
-func (w bashWorkspace) Rename(_ context.Context, oldName, newName string) error {
+func (w bashWorkspace) Rename(ctx context.Context, oldName, newName string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if w.readOnly {
 		return fs.ErrPermission
 	}

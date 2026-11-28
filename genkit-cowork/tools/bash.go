@@ -69,9 +69,9 @@ type BashSpawnContext struct {
 type BashSpawnHook func(BashSpawnContext) BashSpawnContext
 
 // WithCustomBashOperator injects a custom BashOperator implementation.
-// Pass NewHostBashOperator() directly to opt in to the legacy host shell,
-// host environment, and host transcript files. Other operators and wrappers
-// get no implicit host environment or host transcript files.
+// Pass NewHostBashOperator() directly to get the legacy spawn-hook environment
+// and automatic host transcripts. Wrapping it still runs the host shell, but
+// NewBashTool treats the wrapper as a custom operator.
 func WithCustomBashOperator(operator BashOperator) BashToolOption {
 	return func(opts *bashToolOptions) {
 		opts.operator = operator
@@ -232,10 +232,12 @@ func NewBashTool(g *genkit.Genkit, cwd string, opts ...BashToolOption) ai.Tool {
 	}
 	description += "Optionally provide a timeout in seconds."
 
-	var retainTranscript func(string) (string, error)
+	var retainTranscript func(context.Context, string) (string, error)
 	if builtInHost {
 		retainTranscript = saveTempOutput
-	} else if operator, ok := options.operator.(interface{ retainBashTranscript(string) (string, error) }); ok {
+	} else if operator, ok := options.operator.(interface {
+		retainBashTranscript(context.Context, string) (string, error)
+	}); ok {
 		retainTranscript = operator.retainBashTranscript
 	}
 
@@ -282,28 +284,28 @@ func NewBashTool(g *genkit.Genkit, cwd string, opts ...BashToolOption) ai.Tool {
 
 			var stop *bashInterruption
 			if errors.As(execErr, &stop) {
-				result := processBashOutput(output, exitCode, nil)
+				result := processBashOutput(ctx, output, exitCode, nil)
 				result.OutputIncomplete = true
 				result.StopReason = stop.reason
 				result.Content += fmt.Sprintf("\n\n[Output incomplete: %s.]", stop.cause)
 				return result, nil
 			}
 			if execErr != nil {
-				var retain func(string) (string, error)
+				var retain func(context.Context, string) (string, error)
 				if builtInHost {
 					retain = retainTranscript
 				}
-				result := processBashOutput(output, exitCode, retain)
+				result := processBashOutput(ctx, output, exitCode, retain)
 				return result, fmt.Errorf("command failed: %w", execErr)
 			}
-			return processBashOutput(output, exitCode, retainTranscript), nil
+			return processBashOutput(ctx, output, exitCode, retainTranscript), nil
 		},
 	)
 }
 
 // processBashOutput applies tail truncation to command output. When
 // retention is enabled, it adds the retained transcript's path to the notice.
-func processBashOutput(output string, exitCode int, retainTranscript func(string) (string, error)) BashToolOutput {
+func processBashOutput(ctx context.Context, output string, exitCode int, retainTranscript func(context.Context, string) (string, error)) BashToolOutput {
 	if output == "" {
 		content := "(no output)"
 		if exitCode != 0 {
@@ -318,7 +320,7 @@ func processBashOutput(output string, exitCode int, retainTranscript func(string
 
 	if truncation.Truncated {
 		if retainTranscript != nil {
-			transcriptPath, err := retainTranscript(output)
+			transcriptPath, err := retainTranscript(ctx, output)
 			if err == nil {
 				fullOutputPath = transcriptPath
 			}
@@ -367,7 +369,10 @@ func processBashOutput(output string, exitCode int, retainTranscript func(string
 
 // saveTempOutput writes content to a temporary file and returns its path.
 // Uses os.CreateTemp which works across platforms (Linux, macOS, Windows).
-func saveTempOutput(content string) (string, error) {
+func saveTempOutput(ctx context.Context, content string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	id := make([]byte, 8)
 	if _, err := rand.Read(id); err != nil {
 		return "", err
@@ -378,10 +383,8 @@ func saveTempOutput(content string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to create temp file: %w", err)
 	}
-	defer f.Close()
-
-	if _, err := f.WriteString(content); err != nil {
-		os.Remove(f.Name())
+	if err := writeBashTranscript(ctx, f, content); err != nil {
+		_ = os.Remove(f.Name())
 		return "", fmt.Errorf("failed to write temp file: %w", err)
 	}
 
@@ -391,6 +394,23 @@ func saveTempOutput(content string) (string, error) {
 		return f.Name(), nil
 	}
 	return absPath, nil
+}
+
+// writeBashTranscript takes ownership of file so callers can remove a partial
+// transcript after it is closed, including on Windows.
+func writeBashTranscript(ctx context.Context, file *os.File, content string) (err error) {
+	defer func() { err = errors.Join(err, file.Close(), ctx.Err()) }()
+	for len(content) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		chunk := min(len(content), 32<<10)
+		if _, err := file.WriteString(content[:chunk]); err != nil {
+			return err
+		}
+		content = content[chunk:]
+	}
+	return nil
 }
 
 // lastLineOf returns the last line of a string without allocating a full
