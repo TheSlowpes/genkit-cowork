@@ -53,7 +53,12 @@ func (w bashWorkspace) Chtimes(ctx context.Context, name string, atime, mtime ti
 	})
 }
 
-func (w bashWorkspace) Lchtimes(_ context.Context, name string, atime, mtime time.Time) error {
+// Lchtimes updates timestamps relative to the rooted parent without following
+// the final path component.
+func (w bashWorkspace) Lchtimes(ctx context.Context, name string, atime, mtime time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	base := path.Base(name)
 	if base == "/" || base == "." || base == ".." {
 		return fs.ErrInvalid
