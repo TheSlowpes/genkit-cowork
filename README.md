@@ -94,41 +94,62 @@ Its `.gitignore` can be a relative symlink to another file in the workspace.
 Retargeting the host symlink used to configure the workspace does not change
 the grant. On Linux and macOS, the grant stays bound to the directory if it
 is renamed. On Windows, the open handle prevents renaming the directory.
-Standalone file tools retain their host path behavior, and `NewBashTool` uses
-the host shell by default. To opt in with `NewBashTool`, create the operator
-with `NewConfinedBashOperator(hostDir)` and pass it with `WithCustomBashOperator`.
+Standalone file tools retain their host path behavior. Use the workspace
+variants when you want file tools to accept the same guest paths as Bash,
+including transcript paths.
 
-Confined Bash scripts start at the guest mount and changes there persist on
-disk. Use Bash syntax and slash-separated guest paths on every platform.
+#### Bash default and host migration
+
+`NewBashTool(g, cwd)` now grants `cwd` to confined Bash at `/workspace`.
+The `bash` tool name and input and output fields are unchanged. This is a
+breaking behavior change for scripts that relied on the host shell. To keep
+running host binaries such as `git` and `go`, or Windows `.cmd` scripts, register
+the legacy operator explicitly:
+
+```go
+bashTool := tools.NewBashTool(g, cwd,
+    tools.WithCustomBashOperator(tools.NewHostBashOperator()),
+)
+```
+
+The host operator uses Bash on Linux and macOS and CMD on Windows. For example,
+run `git status` on the host or `.\build.cmd` on Windows. It keeps the host
+working directory and environment behavior and saves truncated output to a host
+temp file. Its spawn hook starts with the host shell environment, including the
+legacy PATH setup. Hooks for confined and other custom operators start with
+an empty environment. A wrapper around the host operator does not opt in to
+the legacy hook environment or host transcripts.
+
+The standalone confined tool opens `cwd` at registration and retains the
+grant for the tool's lifetime. Use `NewWorkspace` and `NewWorkspaceBashTool`
+when you want to close the grant explicitly. Confined Bash scripts start at
+the guest mount and changes there persist on disk. Use Bash syntax and
+slash-separated guest paths on Linux, macOS, and Windows.
 Subshells such as `(cd /project && [[ -r notes.txt ]] && cat notes.txt)` run
 in the same interpreter. On Linux and macOS, Bash maps the host process's
 effective user and group to the guest user and group for permission checks.
 Host permissions and read-only mount restrictions still apply.
-The separate `bash` command is unavailable. Use `source ./script.sh` to run a
-workspace script in the current shell.
+Use `source ./script.sh` in place of the separate `bash` command.
 The working directory, variables, functions, and virtual files are fresh on
-each call. A spawn hook can select an existing subdirectory using a host path
+each call. The command prefix runs before the command; the spawn hook sees
+both together and can select an existing subdirectory using a host path
 under the original configured path. The interpreter supplies virtual
 environment defaults and applies the hook's explicit values. It cannot run
 host binaries or use the network.
 
-Only the built-in host operator prepopulates a spawn hook's environment.
-With any custom operator, including a wrapper, the hook starts empty. If
-your custom host operator's hook relied on inherited values, set the values
-it needs explicitly in `spawn.Env`, as in the example above.
+#### Confined Bash commands and flags
 
-Only the built-in host operator saves truncated output to a host temp file.
-`FilesystemTools`, `NewWorkspaceBashTool`, and `NewBashTool` with the confined
-operator registered directly can return guest transcript paths. Other custom
-operators, including wrappers around confined Bash, manage their own retention.
+The command registry includes `cat`, `cp`, `grep`, `head`, `ls`, `mkdir`,
+`mv`, `printenv`, `pwd`, `rm`, `sed`, `sort`, `tail`, `touch`, `tr`, `uniq`,
+and `wc`, alongside shell builtins. There are no shell `bash`, `env`, or
+`find` commands. Use `printenv NAME` to inspect a variable and the separate
+`find` tool to discover files.
 
-The compatibility tests cover `set -e`, aliases with `shopt -s expand_aliases`,
-and the workflow suggested by `read`, `sed -n '2p' file | head -c 80`. Run them
-with `task test:tools`. The command registry includes `cat`, `cp`, `grep`,
-`head`, `ls`, `mkdir`, `mv`, `printenv`, `pwd`, `rm`, `sed`, `sort`, `tail`,
-`touch`, `tr`, `uniq`, and `wc`, alongside shell builtins. Use `printenv` to
-inspect environment variables and the registered `find` tool to search files.
-The tests cover the workflows above rather than every flag. The interpreter
+`task test:tools` exercises the prefix `set -e`, aliases enabled with
+`shopt -s expand_aliases`, and the `read` workflow
+`sed -n '2p' file | head -c 80`. It also covers `sed -i`, `mkdir -p`,
+`touch -d`, and `cp --preserve=mode`. Other flags may differ from host
+utilities. The interpreter
 keeps gbash's default policy of denying symlink traversal, including through
 relative links inside the workspace and directory junctions on Windows. The
 disk mount rejects opening special files such as named pipes or devices.
@@ -141,11 +162,11 @@ sticky bits. On Windows, mode copying uses the read-only attribute and
 timestamp updates on links are unsupported. The `chmod` command and ownership
 changes such as `cp --preserve=ownership` are unsupported.
 
-The candidate uses [gbash v0.0.41](https://github.com/ewhauser/gbash/tree/v0.0.41)
+Confined Bash uses [gbash v0.0.41](https://github.com/ewhauser/gbash/tree/v0.0.41)
 at `7cc3528b7139d063e1ebc0edb19540c44ed32d40` and takes
 [just-bash at `ec5ab76`](https://github.com/vercel-labs/just-bash/tree/ec5ab766551d479f2782b078b373d49ddc78bd26)
-as the compatibility reference. This slice uses the upstream Go module as
-published. The candidate runs inside a trusted application process.
+as the compatibility reference. It uses the published Go module and runs
+inside a trusted application process.
 
 ##### Confined Bash execution limits and transcripts
 
@@ -437,7 +458,7 @@ Each pillar can be adopted independently. Use the full framework or pick individ
 
 | Tool | Constructor | Description |
 |------|------------|-------------|
-| Bash | `NewBashTool(g, cwd, ...opts)` | Host shell by default, with optional confined Bash on Linux, macOS, and Windows |
+| Bash | `NewBashTool(g, cwd, ...opts)` | Confined Bash on Linux, macOS, and Windows with explicit host opt-in |
 | Find | `NewFindTool(g, cwd, ...opts)` or `NewWorkspaceFindTool(g, workspace)` | Glob-based file discovery with `**`, `.gitignore`, and truncation |
 | Read | `NewReadTool(g, cwd, ...opts)` or `NewWorkspaceReadTool(g, workspace)` | File/image reading with pagination, truncation, auto-resize |
 | Edit | `NewEditTool(g, cwd, ...opts)` | Find-and-replace with exact/fuzzy matching, unified diff |

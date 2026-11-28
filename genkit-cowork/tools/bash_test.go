@@ -55,18 +55,39 @@ func TestProcessBashOutput_Truncates(t *testing.T) {
 
 func TestBashHostSpawnHook(t *testing.T) {
 	t.Setenv("COWORK_TEST_HOST_ENV", "host")
-	tool := NewBashTool(genkit.Init(t.Context()), t.TempDir(),
+	t.Setenv("ENV_AGENT_DIR", t.TempDir())
+	workspace := t.TempDir()
+	tool := NewBashTool(genkit.Init(t.Context()), workspace,
+		WithCustomBashOperator(NewHostBashOperator()),
+		WithCommandPrefix("echo prefix"),
 		WithBeforeSpawnHook(func(in BashSpawnContext) BashSpawnContext {
 			if !strings.Contains(strings.Join(in.Env, "\n"), "COWORK_TEST_HOST_ENV=host") {
 				t.Error("host Bash hook did not receive the host environment")
 			}
-			in.Cmd = "echo changed"
+			pathFound := false
+			for _, entry := range in.Env {
+				key, val, _ := strings.Cut(entry, "=")
+				if strings.EqualFold(key, "PATH") {
+					pathFound = strings.HasPrefix(val, os.Getenv("ENV_AGENT_DIR")+string(os.PathListSeparator)+"bin")
+				}
+			}
+			if !pathFound || in.Cwd != workspace {
+				t.Error("host Bash hook did not receive the legacy PATH and host working directory")
+			}
+			if in.Cmd != "echo prefix\necho test" {
+				t.Errorf("host Bash hook command = %q, want prefix before command", in.Cmd)
+			}
+			in.Env = append(in.Env, "COWORK_TEST_HOOK_ENV=changed")
+			in.Cmd = `echo "$COWORK_TEST_HOST_ENV/$COWORK_TEST_HOOK_ENV"`
+			if shell, _ := shellCommand(); shell == "cmd" {
+				in.Cmd = `echo %COWORK_TEST_HOST_ENV%/%COWORK_TEST_HOOK_ENV%`
+			}
 			return in
 		}),
 	)
 	out := runBashTool(t, tool, "echo test")
-	if out.ExitCode != 0 || strings.TrimSpace(out.Content) != "changed" {
-		t.Fatalf("host Bash hook output = %+v, want changed", out)
+	if out.ExitCode != 0 || strings.TrimSpace(out.Content) != "host/changed" {
+		t.Fatalf("host Bash hook output = %+v, want host/changed", out)
 	}
 }
 
@@ -79,14 +100,20 @@ func TestBashHostRetainsFullOutput(t *testing.T) {
 	cmd := "cat output.txt"
 	shell, _ := shellCommand()
 	if shell == "cmd" {
-		cmd = "type output.txt"
+		if err := os.WriteFile(filepath.Join(workspace, "legacy.cmd"), []byte("@type output.txt\r\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd = `.\legacy.cmd`
 	}
-	tool := NewBashTool(genkit.Init(t.Context()), workspace)
+	tool := NewBashTool(genkit.Init(t.Context()), workspace, WithCustomBashOperator(NewHostBashOperator()))
 	out := runBashTool(t, tool, cmd)
 	if out.ExitCode != 0 || out.FullOutputPath == "" || !strings.Contains(out.Content, out.FullOutputPath) {
 		t.Fatalf("host output: exit=%d, transcript=%q; want a successful run with transcript", out.ExitCode, out.FullOutputPath)
 	}
 	t.Cleanup(func() { _ = os.Remove(out.FullOutputPath) })
+	if !filepath.IsAbs(out.FullOutputPath) || filepath.Dir(out.FullOutputPath) == workspace {
+		t.Fatalf("host transcript path = %q, want an absolute host temp path", out.FullOutputPath)
+	}
 	data, err := os.ReadFile(out.FullOutputPath)
 	if err != nil || string(data) != full {
 		t.Fatalf("host transcript: %d bytes, err=%v; want %d bytes and no error", len(data), err, len(full))

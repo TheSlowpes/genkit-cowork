@@ -35,21 +35,61 @@ import (
 )
 
 func TestConfinedBashWorkflows(t *testing.T) {
+	const workspaceEnv = "COWORK_TEST_BASH_WORKSPACE"
+	if workspace := os.Getenv(workspaceEnv); workspace != "" {
+		testConfinedBashWorkflows(t, workspace)
+		return
+	}
 	workspace := filepath.Join(t.TempDir(), "host workspace")
 	if err := os.Mkdir(workspace, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if runtime.GOOS == "windows" {
+		// The stand-alone registration owns its directory handle. Let the
+		// child process release it before TempDir removes the workspace.
+		executable, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		child := exec.CommandContext(t.Context(), executable, "-test.run=^TestConfinedBashWorkflows$")
+		child.Env = append(os.Environ(), workspaceEnv+"="+workspace)
+		if output, err := child.CombinedOutput(); err != nil {
+			t.Fatalf("test default Bash in child process: %v\n%s", err, output)
+		}
+		return
+	}
+	testConfinedBashWorkflows(t, workspace)
+}
+
+func testConfinedBashWorkflows(t *testing.T, workspace string) {
+	t.Helper()
 	if err := os.WriteFile(filepath.Join(workspace, "input.txt"), []byte("first\nsecond\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("COWORK_TEST_HOST_ENV", "host")
 	t.Setenv("GBASH_CONFORMANCE_BASH_VERSION_LINE", "host help override")
 
-	operator := newTestConfinedBashOperator(t, workspace)
-	tool := NewBashTool(genkit.Init(t.Context()), workspace,
-		WithCustomBashOperator(operator),
+	g := genkit.Init(t.Context())
+	NewBashTool(g, workspace,
 		WithCommandPrefix("#!/bin/bash\nset -e\n"),
+		WithBeforeSpawnHook(func(spawn BashSpawnContext) BashSpawnContext {
+			if !strings.HasPrefix(spawn.Cmd, "#!/bin/bash\nset -e\n") || spawn.Cwd != workspace || len(spawn.Env) != 0 {
+				t.Errorf("default Bash hook did not receive the prefixed command, configured cwd, and empty environment")
+			}
+			spawn.Env = []string{"PROJECT=example"}
+			return spawn
+		}),
 	)
+	tool := genkit.LookupTool(g, "bash")
+	if tool == nil {
+		t.Fatal("NewBashTool did not register the bash tool")
+	}
+	def := tool.Definition()
+	assertBashSchemaFields(t, def.InputSchema, map[string]string{"command": "string", "timeout": "integer"})
+	assertBashSchemaFields(t, def.OutputSchema, map[string]string{
+		"content": "string", "exitCode": "integer", "fullOutputPath": "string",
+		"outputIncomplete": "boolean", "stopReason": "string",
+	})
 	out := runBashTool(t, tool, `
 shopt -s expand_aliases
 alias print='printf "%s\n"'
@@ -72,10 +112,11 @@ echo unexpected
 
 	out = runBashTool(t, tool, `
 test "$PWD" = /workspace
+test "$(printenv PROJECT)" = example
 test -z "${SHELL_CALL_ONLY+x}"
 test -z "${COWORK_TEST_HOST_ENV+x}"
 if declare -F example_function || alias print 2>/dev/null; then exit 1; fi
-for command in git curl wget; do
+for command in bash env find git curl wget; do
     if command -v "$command"; then exit 1; fi
 done
 cat output.txt
@@ -86,6 +127,29 @@ cat output.txt
 	out = runBashTool(t, tool, "help")
 	if out.ExitCode == 0 || strings.Contains(out.Content, "host help override") {
 		t.Fatalf("help output = %+v, want command unavailable and no host environment", out)
+	}
+	out = runBashTool(t, tool, `printf '%s\n' {1..2200}`)
+	if out.ExitCode != 0 || out.OutputIncomplete || !strings.HasPrefix(out.FullOutputPath, "/workspace/.cowork-bash-") {
+		t.Fatalf("default Bash exit=%d, incomplete=%t, transcript=%q; want a complete guest transcript",
+			out.ExitCode, out.OutputIncomplete, out.FullOutputPath)
+	}
+	transcript, err := os.ReadFile(filepath.Join(workspace, filepath.Base(out.FullOutputPath)))
+	if err != nil || !strings.HasPrefix(string(transcript), "1\n2\n") || !strings.HasSuffix(string(transcript), "2200\n") {
+		t.Fatalf("read default Bash transcript: got %d bytes, err=%v", len(transcript), err)
+	}
+}
+
+func assertBashSchemaFields(t *testing.T, schema map[string]any, want map[string]string) {
+	t.Helper()
+	properties, ok := schema["properties"].(map[string]any)
+	if !ok || len(properties) != len(want) {
+		t.Fatalf("Bash schema properties = %v, want %v", schema["properties"], want)
+	}
+	for name, typ := range want {
+		field, _ := properties[name].(map[string]any)
+		if field["type"] != typ {
+			t.Errorf("Bash schema type for %q = %v, want %q", name, field["type"], typ)
+		}
 	}
 }
 

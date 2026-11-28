@@ -24,9 +24,11 @@
 // every agent reply is routed through the SendReply flow and printed to
 // stdout by the TUI handler.
 //
-// Run with READ_ONLY=1 and ask the agent to find and read README.md from the
-// repository root. This mode grants only the starting directory, also
-// visible to the agent as /workspace.
+// Both modes grant the starting directory at /workspace. With the default
+// filesystem tool set, ask the agent to run sed -n '2p' README.md | head -c 80
+// in confined Bash. With READ_ONLY=1, ask it to find and read README.md.
+// Applications that need host binaries or Windows CMD can register Bash
+// separately using tools.WithCustomBashOperator(tools.NewHostBashOperator()).
 //
 // Usage:
 //
@@ -125,25 +127,24 @@ func main() {
 	agentPrompt := "You are a helpful assistant running in a terminal. " +
 		"You have access to find and read tools only. " +
 		"Do not modify files or run commands. Be concise."
+	workspace, err := tools.NewWorkspace(cwd)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "open workspace: %v\n", err)
+		os.Exit(1)
+	}
+	defer workspace.Close()
 	if readOnly {
-		workspace, err := tools.NewWorkspace(cwd)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "open read-only workspace: %v\n", err)
-			os.Exit(1)
-		}
-		defer workspace.Close()
 		tools.ReadOnlyTools(g, workspace)
 	} else {
-		tools.NewFindTool(g, cwd)
-		tools.NewReadTool(g, cwd)
-		tools.NewBashTool(g, cwd)
-		tools.NewEditTool(g, cwd)
-		tools.NewWriteTool(g, cwd)
+		if _, err := tools.FilesystemTools(g, workspace); err != nil {
+			fmt.Fprintf(os.Stderr, "register workspace tools: %v\n", err)
+			os.Exit(1)
+		}
 		tools.NewSearchSessionMemoryTool(g, vectorOperator)
 		tools.NewSearchTenantMemoryTool(g, vectorOperator)
 		agentTools = []string{"bash", "find", "read", "edit", "write", "search-session-memory", "search-tenant-memory"}
 		agentPrompt = "You are a helpful assistant running in a terminal. " +
-			"You have access to bash, find, read, edit, write, and memory search tools. " +
+			"Use confined Bash and the file tools in /workspace. Use the find tool for file discovery. " +
 			"Be concise."
 	}
 
