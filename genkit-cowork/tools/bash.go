@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -115,9 +116,25 @@ type BashToolInput struct {
 type BashToolOutput struct {
 	Content  string `json:"content"`
 	ExitCode int    `json:"exitCode"`
-	// FullOutputPath is the host transcript path, when retained by the built-in operator.
+	// FullOutputPath points to a retained transcript. For confined Bash this is a guest path.
 	FullOutputPath string `json:"fullOutputPath,omitempty"`
+	// OutputIncomplete reports that the operator stopped the script before it finished.
+	OutputIncomplete bool `json:"outputIncomplete,omitempty"`
+	// StopReason explains why execution stopped, when OutputIncomplete is true.
+	StopReason string `json:"stopReason,omitempty"`
 }
+
+// bashInterruption carries a stop reason through the existing BashOperator API.
+// The registered tool returns it alongside the preview, since Genkit discards
+// the result if the handler returns an error.
+type bashInterruption struct {
+	reason   string
+	cause    error
+	exitCode int
+}
+
+func (e *bashInterruption) Error() string { return e.cause.Error() }
+func (e *bashInterruption) Unwrap() error { return e.cause }
 
 type defaultBashOperator struct{}
 
@@ -199,6 +216,13 @@ func NewBashTool(g *genkit.Genkit, cwd string, opts ...BashToolOption) ai.Tool {
 	}
 	description += "Optionally provide a timeout in seconds."
 
+	var retainTranscript func(string) (string, error)
+	if options.builtInHost {
+		retainTranscript = saveTempOutput
+	} else if operator, ok := options.operator.(interface{ retainBashTranscript(string) (string, error) }); ok {
+		retainTranscript = operator.retainBashTranscript
+	}
+
 	return genkit.DefineTool(
 		g,
 		"bash",
@@ -233,20 +257,30 @@ func NewBashTool(g *genkit.Genkit, cwd string, opts ...BashToolOption) ai.Tool {
 
 			output, exitCode, execErr := options.operator.Exec(ctx, cmd, execCwd, input.Timeout, execOpts...)
 
-			// Process the output through truncation.
-			result := processBashOutput(output, exitCode, options.builtInHost)
+			var stop *bashInterruption
+			if errors.As(execErr, &stop) {
+				result := processBashOutput(output, exitCode, nil)
+				result.OutputIncomplete = true
+				result.StopReason = stop.reason
+				result.Content += fmt.Sprintf("\n\n[Output incomplete: %s.]", stop.cause)
+				return result, nil
+			}
 			if execErr != nil {
+				var retain func(string) (string, error)
+				if options.builtInHost {
+					retain = retainTranscript
+				}
+				result := processBashOutput(output, exitCode, retain)
 				return result, fmt.Errorf("command failed: %w", execErr)
 			}
-			return result, nil
+			return processBashOutput(output, exitCode, retainTranscript), nil
 		},
 	)
 }
 
 // processBashOutput applies tail truncation to command output. When
-// retention is enabled, it saves the full output to a temp file and adds
-// the path to the truncation notice.
-func processBashOutput(output string, exitCode int, retainFullOutput bool) BashToolOutput {
+// retention is enabled, it adds the retained transcript's path to the notice.
+func processBashOutput(output string, exitCode int, retainTranscript func(string) (string, error)) BashToolOutput {
 	if output == "" {
 		content := "(no output)"
 		if exitCode != 0 {
@@ -260,10 +294,10 @@ func processBashOutput(output string, exitCode int, retainFullOutput bool) BashT
 	var fullOutputPath string
 
 	if truncation.Truncated {
-		if retainFullOutput {
-			tempPath, saveErr := saveTempOutput(output)
-			if saveErr == nil {
-				fullOutputPath = tempPath
+		if retainTranscript != nil {
+			transcriptPath, err := retainTranscript(output)
+			if err == nil {
+				fullOutputPath = transcriptPath
 			}
 		}
 

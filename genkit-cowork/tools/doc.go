@@ -21,5 +21,6 @@
 //
 // Bash uses the host shell by default and accepts an opt-in confined operator
 // bound to a caller-granted disk directory on Linux, macOS, and Windows.
-// Only the built-in host Bash tool saves full output to host temporary files.
+// The confined operator enforces execution limits and can retain complete
+// transcripts in the workspace.
 package tools

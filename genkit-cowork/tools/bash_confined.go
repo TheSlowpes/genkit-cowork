@@ -21,28 +21,44 @@ package tools
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
-	"math"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ewhauser/gbash"
 	"github.com/ewhauser/gbash/commands"
 	gbfs "github.com/ewhauser/gbash/fs"
 	"github.com/ewhauser/gbash/policy"
+	"github.com/ewhauser/gbash/shell/analysis"
+	"github.com/ewhauser/gbash/shell/syntax"
 )
 
-const confinedBashStreamLimit = 1 << 20
+const (
+	confinedBashTimeout     = 30 * time.Second
+	confinedBashStepLimit   = 5_000
+	confinedBashOutputLimit = 1 << 20
+)
+
+var (
+	bashTimeout     = &bashInterruption{"timeout", context.DeadlineExceeded, 124}
+	bashCanceled    = &bashInterruption{"canceled", context.Canceled, 130}
+	bashStepLimit   = &bashInterruption{"step_limit", errors.New("Bash interpreter step limit reached"), 126}
+	bashOutputLimit = &bashInterruption{"output_limit", errors.New("Bash output byte limit reached"), 125}
+	bashSelect      = &bashInterruption{"unsupported_syntax", errors.New("Bash select is unsupported"), 126}
+)
 
 type confinedBashOperator struct {
 	workspace string
 	mount     string
 	root      *os.Root
-	shell     *gbash.Runtime
+	shellOpts []gbash.Option
 }
 
 // NewConfinedBashOperator grants a Bash operator read and write access to a
@@ -102,11 +118,11 @@ func (w *Workspace) NewConfinedBashOperator() (BashOperator, error) {
 
 	// Keep the interpreter's own files (for example, /bin and /tmp) in memory.
 	// Keep gbash's default policy of denying symlink traversal.
-	shell, err := gbash.New(
+	shellOpts := []gbash.Option{
 		gbash.WithRegistry(registry),
 		gbash.WithLimitOverrides(policy.Limits{
-			MaxStdoutBytes: confinedBashStreamLimit,
-			MaxStderrBytes: confinedBashStreamLimit,
+			MaxStdoutBytes: confinedBashOutputLimit,
+			MaxStderrBytes: confinedBashOutputLimit,
 		}),
 		gbash.WithFileSystem(gbash.MountableFileSystem(gbash.MountableFileSystemOptions{
 			WorkingDir: w.guestPath,
@@ -117,23 +133,50 @@ func (w *Workspace) NewConfinedBashOperator() (BashOperator, error) {
 				}),
 			}},
 		})),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("initialize confined bash: %w", err)
 	}
-	return &confinedBashOperator{workspace: w.hostDir, mount: w.guestPath, root: w.root, shell: shell}, nil
+	return &confinedBashOperator{workspace: w.hostDir, mount: w.guestPath, root: w.root, shellOpts: shellOpts}, nil
 }
 
 func (o *confinedBashOperator) bashToolDescription() string {
-	return "The disk workspace is mounted at " + o.mount + ". "
+	return fmt.Sprintf("The disk workspace is mounted at %s. "+
+		"Execution stops after %d seconds, %d interpreter steps, or %s of combined output. "+
+		"A positive timeout can shorten the time limit. "+
+		"If a complete transcript was retained, use workspace read with fullOutputPath. ",
+		o.mount, int(confinedBashTimeout/time.Second), confinedBashStepLimit, FormatSize(confinedBashOutputLimit))
+}
+
+// retainBashTranscript stores the transcript directly in the granted directory.
+// An exclusive create prevents overwriting an existing file.
+func (o *confinedBashOperator) retainBashTranscript(output string) (string, error) {
+	name := ".cowork-bash-" + rand.Text() + ".log"
+	file, err := o.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return "", err
+	}
+	_, writeErr := file.WriteString(output)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		_ = o.root.Remove(name)
+		return "", err
+	}
+	return path.Join(o.mount, name), nil
 }
 
 // Exec runs a script within the workspace. cwd uses host path syntax, as it
 // does in BashOperator. An empty cwd starts at the workspace root.
 func (o *confinedBashOperator) Exec(ctx context.Context, cmd, cwd string, timeout *int, opts ...ExecOption) (string, int, error) {
-	if err := ctx.Err(); err != nil {
-		return "", -1, err
+	if stop := confinedBashStop(ctx); stop != nil {
+		return "", stop.exitCode, stop
 	}
+	duration := confinedBashTimeout
+	if timeout != nil {
+		if *timeout <= 0 {
+			return "", bashTimeout.exitCode, bashTimeout
+		}
+		duration = time.Duration(min(*timeout, int(confinedBashTimeout/time.Second))) * time.Second
+	}
+	ctx, endTimeout := context.WithTimeoutCause(ctx, duration, bashTimeout)
+	defer endTimeout()
+
 	if cwd == "" {
 		cwd = o.workspace
 	}
@@ -148,13 +191,6 @@ func (o *confinedBashOperator) Exec(ctx context.Context, cmd, cwd string, timeou
 	guestDir := path.Join("/", filepath.ToSlash(rel))
 	workDir := path.Join(o.mount, guestDir)
 
-	var duration time.Duration
-	if timeout != nil {
-		if *timeout <= 0 {
-			return "", -1, context.DeadlineExceeded
-		}
-		duration = time.Duration(min(int64(*timeout), math.MaxInt64/int64(time.Second))) * time.Second
-	}
 	options := execOptions{}
 	for _, opt := range opts {
 		opt(&options)
@@ -185,46 +221,68 @@ func (o *confinedBashOperator) Exec(ctx context.Context, cmd, cwd string, timeou
 	if !info.IsDir() {
 		return "", -1, fmt.Errorf("bash working directory is not a directory: %s", workDir)
 	}
-	session, err := o.shell.NewSession(ctx)
+	ctx, stopExecution := context.WithCancelCause(ctx)
+	defer stopExecution(nil)
+	var steps atomic.Int64
+	observer := analysis.ObserverFunc(func(state analysis.Context, event analysis.Event) {
+		if _, ok := event.(analysis.StatementEnter); !ok {
+			return
+		}
+		if steps.Add(1) > confinedBashStepLimit {
+			stopExecution(bashStepLimit)
+			return
+		}
+		// gbash's select input loop does not cooperate with cancellation.
+		// Stop before dispatching the statement, including in sourced scripts.
+		if loop, ok := state.Statement().Cmd.(*syntax.ForClause); ok && loop.Select {
+			stopExecution(bashSelect)
+		}
+	})
+	// The observer belongs to the runtime, so give each call its own observer
+	// and cancellation state. The registry and workspace grant are shared.
+	shell, err := gbash.New(append([]gbash.Option{gbash.WithAnalysisObserver(observer)}, o.shellOpts...)...)
 	if err != nil {
-		return "", -1, fmt.Errorf("open confined bash session: %w", err)
+		return "", -1, fmt.Errorf("initialize confined bash: %w", err)
 	}
-	var capture confinedBashCapture
-	stdout := confinedBashStream{capture: &capture, remaining: confinedBashStreamLimit}
-	stderr := confinedBashStream{capture: &capture, remaining: confinedBashStreamLimit}
-	result, err := session.Exec(ctx, &gbash.ExecutionRequest{
+	capture := confinedBashCapture{stop: stopExecution}
+	result, err := shell.Run(ctx, &gbash.ExecutionRequest{
 		Script:  cmd,
 		Env:     env,
 		WorkDir: workDir,
-		Timeout: duration,
-		Stdout:  &stdout,
-		Stderr:  &stderr,
+		Stdout:  &capture,
+		Stderr:  &capture,
 	})
-	if result == nil {
-		return "", -1, err
-	}
-	// gbash adds control messages to its result after the stream writes finish.
-	if result.ControlStderr != "" {
-		fmt.Fprintln(&stderr, result.ControlStderr)
-	}
 	output := capture.String()
-	if result.StdoutTruncated || result.StderrTruncated {
-		output += "\n\n[Output incomplete: the interpreter capture limit was exceeded.]"
+	if stop := confinedBashStop(ctx); stop != nil {
+		return output, stop.exitCode, stop
 	}
-	if result.TimedOut {
-		return output, result.ExitCode, context.DeadlineExceeded
-	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return output, result.ExitCode, ctxErr
+	if result == nil {
+		return output, -1, err
 	}
 	return output, result.ExitCode, err
 }
 
-// confinedBashCapture keeps both streams in write order while each writer
-// enforces its own byte limit.
+// confinedBashStop preserves the first limit reached or the caller's cancellation.
+func confinedBashStop(ctx context.Context) *bashInterruption {
+	var stop *bashInterruption
+	switch {
+	case errors.As(context.Cause(ctx), &stop):
+		return stop
+	case ctx.Err() == context.DeadlineExceeded:
+		return bashTimeout
+	case ctx.Err() == context.Canceled:
+		return bashCanceled
+	default:
+		return nil
+	}
+}
+
+// confinedBashCapture keeps both streams in write order and stops execution on
+// the first write that would exceed their shared limit.
 type confinedBashCapture struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
+	mu   sync.Mutex
+	buf  bytes.Buffer
+	stop context.CancelCauseFunc
 }
 
 func (c *confinedBashCapture) String() string {
@@ -233,17 +291,14 @@ func (c *confinedBashCapture) String() string {
 	return c.buf.String()
 }
 
-type confinedBashStream struct {
-	capture   *confinedBashCapture
-	remaining int
-}
-
-func (s *confinedBashStream) Write(p []byte) (int, error) {
-	s.capture.mu.Lock()
-	defer s.capture.mu.Unlock()
-	n := min(len(p), s.remaining)
-	s.capture.buf.Write(p[:n])
-	s.remaining -= n
-	// Consume overflow without stopping the command. gbash reports clipping.
-	return len(p), nil
+func (c *confinedBashCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := min(len(p), confinedBashOutputLimit-c.buf.Len())
+	c.buf.Write(p[:n])
+	if n < len(p) {
+		c.stop(bashOutputLimit)
+		return n, bashOutputLimit
+	}
+	return n, nil
 }

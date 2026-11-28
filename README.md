@@ -112,9 +112,9 @@ your custom host operator's hook relied on inherited values, set the values
 it needs explicitly in `spawn.Env`, as in the example above.
 
 Only the built-in host operator saves truncated output to a host temp file.
-Custom operators, including wrappers, return a tail preview with
-`fullOutputPath` omitted. Custom operators that previously relied on that
-host temp file now need to manage any transcript retention themselves.
+`FilesystemTools`, `NewWorkspaceBashTool`, and `NewBashTool` with the confined
+operator registered directly can return guest transcript paths. Other custom
+operators, including wrappers around confined Bash, manage their own retention.
 
 The compatibility tests cover `set -e`, aliases with `shopt -s expand_aliases`,
 and the workflow suggested by `read`, `sed -n '2p' file | head -c 80`. Run them
@@ -140,13 +140,37 @@ at `7cc3528b7139d063e1ebc0edb19540c44ed32d40` and takes
 as the compatibility reference. This slice uses the upstream Go module as
 published. The candidate runs inside a trusted application process.
 
-Before switching the default, the workspace needs optional mounts, and
-execution needs a finite default timeout and a limit that stops scripts on
-output overflow. This candidate honors the caller's context and optional
-timeout. The tool captures stdout and stderr together in write order, keeping
-up to 1 MiB per stream.
-The preview marks the output incomplete if either stream exceeds that limit.
-Full confined transcripts are not retained yet.
+Before switching the default, the workspace needs optional mounts.
+
+##### Confined Bash execution limits and transcripts
+
+Confined Bash stops cooperatively on caller cancellation or deadline. Each
+call is limited to 30 seconds, 5,000 interpreter statement steps, and 1 MiB of
+combined stdout and stderr in write order. The output limit applies to the
+captured streams; files written by the script are separate. A positive
+`timeout` in seconds can shorten the 30-second limit. Zero or a negative value
+expires before execution.
+
+When execution stops early, `content` contains the available tail,
+`outputIncomplete` is `true`, and `stopReason` is `timeout`, `canceled`,
+`step_limit`, or `output_limit`. The interpreter's `select` statement is
+unsupported and stops the script with `stopReason: "unsupported_syntax"`.
+These results have no `fullOutputPath`; writes the script already made remain
+in the workspace.
+
+The regular tail preview keeps at most 2,000 lines or 50 KiB of script
+output. When that preview omits any complete output, confined Bash attempts
+to save the transcript as `.cowork-bash-<id>.log` at the workspace root. The
+file persists across calls and restarts. Each transcript is at most 1 MiB;
+the application or workspace owner is responsible for deleting old transcripts.
+If the file cannot be saved, the preview still returns without a path.
+Preview truncation alone does not set `outputIncomplete`.
+
+Pass `fullOutputPath` to workspace `read`, using the same workspace
+registration as in the example above. For instance, if Bash runs
+`printf '%s\n' {1..2200}` and returns a path, call
+`read` with `{"path": "<fullOutputPath>", "offset": 1, "limit": 100}` to
+inspect the first 100 lines.
 
 ### 3. Set up message handling
 
