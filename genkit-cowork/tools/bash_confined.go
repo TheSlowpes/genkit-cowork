@@ -36,7 +36,6 @@ import (
 	"github.com/ewhauser/gbash"
 	"github.com/ewhauser/gbash/commands"
 	gbfs "github.com/ewhauser/gbash/fs"
-	"github.com/ewhauser/gbash/policy"
 	"github.com/ewhauser/gbash/shell/analysis"
 	"github.com/ewhauser/gbash/shell/syntax"
 )
@@ -101,11 +100,11 @@ func (w *Workspace) NewConfinedBashOperator() (BashOperator, error) {
 		return nil, err
 	}
 
-	// Use an allowlist. The upstream default includes commands like help,
-	// whose conformance mode consults a host environment variable.
+	// Exclude commands that buffer output from other commands before forwarding
+	// it, and commands such as help that consult the host environment.
 	defaults := gbash.DefaultRegistry()
 	registry := commands.NewRegistry()
-	for _, name := range strings.Fields("cat cp env find grep head ls mkdir mv printenv pwd rm sed sort tail touch tr uniq wc") {
+	for _, name := range strings.Fields("cat cp grep head ls mkdir mv printenv pwd rm sed sort tail touch tr uniq wc") {
 		cmd, ok := defaults.Lookup(name)
 		if !ok {
 			return nil, fmt.Errorf("confined bash command %q is unavailable", name)
@@ -119,12 +118,6 @@ func (w *Workspace) NewConfinedBashOperator() (BashOperator, error) {
 	// Keep gbash's default policy of denying symlink traversal.
 	shellOpts := []gbash.Option{
 		gbash.WithRegistry(registry),
-		gbash.WithLimitOverrides(policy.Limits{
-			// gbash can buffer output from commands run via env or find.
-			// Preserve the first excess byte so the outer capture detects overflow.
-			MaxStdoutBytes: confinedBashOutputLimit + 1,
-			MaxStderrBytes: confinedBashOutputLimit + 1,
-		}),
 		gbash.WithFileSystem(gbash.MountableFileSystem(gbash.MountableFileSystemOptions{
 			WorkingDir: w.guestPath,
 			Mounts:     mounts,

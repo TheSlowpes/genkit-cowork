@@ -275,7 +275,7 @@ func TestConfinedBashDoesNotLaunchSeparateInterpreter(t *testing.T) {
 	}
 	for _, script := range []string{
 		`bash -c 'printf "child ran\n"'`,
-		`env bash -c 'printf "child ran\n"'`,
+		`bash -s < plain.sh`,
 		`/bin/bash plain.sh`,
 		`./with-shebang.sh`,
 		`./plain.sh`,
@@ -288,6 +288,21 @@ func TestConfinedBashDoesNotLaunchSeparateInterpreter(t *testing.T) {
 	out := runBashTool(t, bash, `source ./plain.sh`)
 	if out.ExitCode != 0 || out.Content != "child ran\n" {
 		t.Errorf("Bash source = %+v; want the script to run in the current shell", out)
+	}
+}
+
+func TestConfinedBashOmitsBufferedCommandWrappers(t *testing.T) {
+	bash, err := NewWorkspaceBashTool(genkit.Init(t.Context()), openTestWorkspace(t, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, script := range []string{`env`, `find .`} {
+		if out := runBashTool(t, bash, script); out.ExitCode != 127 || out.OutputIncomplete {
+			t.Errorf("Bash %q = %+v; want command not found", script, out)
+		}
+	}
+	if out := runBashTool(t, bash, `PROJECT=example printenv PROJECT`); out.ExitCode != 0 || out.Content != "example\n" {
+		t.Errorf("Bash printenv = %+v; want the requested environment value", out)
 	}
 }
 

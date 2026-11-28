@@ -113,20 +113,25 @@ rm notes/remove.txt
 	if err := operator.root.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened := newTestConfinedBashOperator(t, workspace)
-	tool = NewBashTool(genkit.Init(t.Context()), workspace, WithCustomBashOperator(reopened))
-	out = runBashTool(t, tool, `
+	reopened := openTestWorkspace(t, workspace)
+	g := genkit.Init(t.Context())
+	if _, err := FilesystemTools(g, reopened); err != nil {
+		t.Fatal(err)
+	}
+	out = runBashTool(t, genkit.LookupTool(g, "bash"), `
 set -e
 cd notes
 pwd
 ls
-find /workspace/notes -type f
 cat final.txt
 `)
-	want := "/workspace/notes\nfinal.txt\n/workspace/notes/final.txt\nedited\n"
+	want := "/workspace/notes\nfinal.txt\nedited\n"
 	if out.ExitCode != 0 || out.Content != want {
 		t.Fatalf("reopened workspace = %+v, want %q", out, want)
 	}
+	assertFindResult(t, genkit.LookupTool(g, "find"), FindToolInput{
+		Path: "/workspace/notes", Pattern: "*.txt",
+	}, "/workspace/notes", []string{"final.txt"})
 }
 
 func newTestConfinedBashOperator(t *testing.T, workspace string) *confinedBashOperator {

@@ -121,9 +121,10 @@ operators, including wrappers around confined Bash, manage their own retention.
 
 The compatibility tests cover `set -e`, aliases with `shopt -s expand_aliases`,
 and the workflow suggested by `read`, `sed -n '2p' file | head -c 80`. Run them
-with `task test:tools`. The command registry includes `cat`, `cp`,
-`env`, `find`, `grep`, `head`, `ls`, `mkdir`, `mv`, `printenv`, `pwd`, `rm`,
-`sed`, `sort`, `tail`, `touch`, `tr`, `uniq`, and `wc`, alongside shell builtins.
+with `task test:tools`. The command registry includes `cat`, `cp`, `grep`,
+`head`, `ls`, `mkdir`, `mv`, `printenv`, `pwd`, `rm`, `sed`, `sort`, `tail`,
+`touch`, `tr`, `uniq`, and `wc`, alongside shell builtins. Use `printenv` to
+inspect environment variables and the registered `find` tool to search files.
 The tests cover the workflows above rather than every flag. The interpreter
 keeps gbash's default policy of denying symlink traversal, including through
 relative links inside the workspace and directory junctions on Windows. The
@@ -150,8 +151,7 @@ call is limited to 30 seconds, 5,000 interpreter statement steps, and 1 MiB of
 combined stdout and stderr in the order they reach the capture. Subshells,
 functions, `eval`, and sourced scripts share the call's statement budget.
 The output limit applies to the captured streams; files written by the script
-are separate. gbash buffers some output from commands run via `env` or
-`find -exec`; the limit applies when that output reaches the capture.
+are separate.
 A positive `timeout` in seconds can shorten the 30-second limit. Zero or a
 negative value expires before execution.
 
