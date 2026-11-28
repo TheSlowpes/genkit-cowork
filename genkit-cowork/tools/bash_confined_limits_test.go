@@ -116,6 +116,52 @@ func TestConfinedBashStopsAtCombinedOutputLimit(t *testing.T) {
 	}
 }
 
+func TestConfinedBashStopsAtSingleStreamOutputLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		command string
+	}{
+		{"stdout", `cat fill.txt`},
+		{"stderr", `cat fill.txt >&2`},
+		{"nested stdout", `bash -c 'cat fill.txt'`},
+		{"nested stderr", `bash -c 'cat fill.txt >&2'`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hostDir := t.TempDir()
+			bash, err := NewWorkspaceBashTool(genkit.Init(t.Context()), openTestWorkspace(t, hostDir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			const marker = "last complete line\n"
+			atLimit := strings.Repeat("x", confinedBashOutputLimit-len(marker)-1) + "\n" + marker
+			writeTestFile(t, filepath.Join(hostDir, "fill.txt"), atLimit+"!")
+
+			out := runBashTool(t, bash, tc.command+`; touch later.txt`)
+			if !out.OutputIncomplete || out.StopReason != "output_limit" || out.ExitCode != 125 ||
+				out.FullOutputPath != "" || !strings.Contains(out.Content, marker) ||
+				len(out.Content) > DefaultMaxBytes+256 {
+				t.Errorf("Bash overflow: exit=%d, incomplete=%t, reason=%q, path=%q, preview tail=%q",
+					out.ExitCode, out.OutputIncomplete, out.StopReason, out.FullOutputPath,
+					out.Content[max(0, len(out.Content)-160):])
+			}
+			if entries, err := os.ReadDir(hostDir); err != nil || len(entries) != 1 || entries[0].Name() != "fill.txt" {
+				t.Errorf("workspace entries = %v, %v; want only fill.txt", entries, err)
+			}
+
+			writeTestFile(t, filepath.Join(hostDir, "fill.txt"), atLimit)
+			out = runBashTool(t, bash, tc.command)
+			if out.ExitCode != 0 || out.OutputIncomplete || out.StopReason != "" || out.FullOutputPath == "" {
+				t.Fatalf("Bash at byte limit: exit=%d, incomplete=%t, reason=%q, path=%q",
+					out.ExitCode, out.OutputIncomplete, out.StopReason, out.FullOutputPath)
+			}
+			got, err := os.ReadFile(filepath.Join(hostDir, path.Base(out.FullOutputPath)))
+			if err != nil || string(got) != atLimit {
+				t.Errorf("transcript at byte limit: got %d bytes, %v; want the %d-byte fixture", len(got), err, len(atLimit))
+			}
+		})
+	}
+}
+
 func TestConfinedBashStopsAtStepLimit(t *testing.T) {
 	hostDir := t.TempDir()
 	workspace, err := NewWorkspace(hostDir)
@@ -139,21 +185,92 @@ func TestConfinedBashStopsAtStepLimit(t *testing.T) {
 	}
 }
 
-func TestConfinedBashRejectsSelect(t *testing.T) {
-	workspace, err := NewWorkspace(t.TempDir())
+func TestConfinedBashSharesStepLimitWithNestedShells(t *testing.T) {
+	hostDir := t.TempDir()
+	bash, err := NewWorkspaceBashTool(genkit.Init(t.Context()), openTestWorkspace(t, hostDir))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = workspace.Close() })
-	operator, err := workspace.NewConfinedBashOperator()
-	if err != nil {
-		t.Fatal(err)
+	// Neither child reaches the limit on its own.
+	out := runBashTool(t, bash, `set -e
+		bash -c 'for i in {1..1500}; do :; done; printf "first finished\n"'
+		bash -c 'for i in {1..1500}; do :; done; touch child.txt'
+		touch parent.txt`)
+	if !out.OutputIncomplete || out.StopReason != "step_limit" || out.ExitCode != 126 ||
+		out.FullOutputPath != "" || !strings.HasPrefix(out.Content, "first finished\n") {
+		t.Errorf("Bash shared step limit = %+v", out)
 	}
-	bash := NewBashTool(genkit.Init(t.Context()), "", WithCustomBashOperator(operator))
+	if entries, err := os.ReadDir(hostDir); err != nil || len(entries) != 0 {
+		t.Errorf("workspace entries = %v, %v; want no files after interruption", entries, err)
+	}
+	out = runBashTool(t, bash, `printf 'fresh call\n'`)
+	if out.OutputIncomplete || out.ExitCode != 0 || out.Content != "fresh call\n" {
+		t.Errorf("Bash after step limit = %+v; want a fresh budget", out)
+	}
+}
 
-	out := runBashTool(t, bash, `select item in red blue; do printf '%s\n' "$item"; break; done <<< 1`)
-	if !out.OutputIncomplete || out.StopReason != "unsupported_syntax" || !strings.HasPrefix(out.Content, "(no output)") {
-		t.Fatalf("confined Bash select = %+v, want refusal before execution", out)
+func TestConfinedBashRejectsSelect(t *testing.T) {
+	// Supply valid input so a missing check fails the test without entering an
+	// input retry loop at EOF.
+	const selectScript = `select item in red blue; do touch selected.txt; break; done <<< 1`
+	for _, tc := range []struct {
+		name    string
+		command string
+	}{
+		{"direct", selectScript},
+		{"eval", `eval "` + selectScript + `"`},
+		{"source", `source ./choice.sh`},
+		{"substitution", `choice=$(` + selectScript + `)`},
+		{"trap", `trap '` + selectScript + `' EXIT; exit`},
+		{"child command", `bash -c '` + selectScript + `'`},
+		{"child through env", `env bash -c '` + selectScript + `'`},
+		{"child file", `bash choice.sh`},
+		{"child stdin", `bash -s < choice.sh`},
+		{"interactive child stdin", `bash -i < choice.sh`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hostDir := t.TempDir()
+			bash, err := NewWorkspaceBashTool(genkit.Init(t.Context()), openTestWorkspace(t, hostDir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeTestFile(t, filepath.Join(hostDir, "choice.sh"), selectScript+"\n")
+
+			out := runBashTool(t, bash, tc.command+`; touch later.txt`)
+			if !out.OutputIncomplete || out.StopReason != "unsupported_syntax" || out.ExitCode != 126 ||
+				out.FullOutputPath != "" || strings.Contains(out.Content, "1) red") || strings.Contains(out.Content, "#? ") {
+				t.Errorf("confined Bash select = %+v; want refusal before the menu or prompt", out)
+			}
+			if entries, err := os.ReadDir(hostDir); err != nil || len(entries) != 1 || entries[0].Name() != "choice.sh" {
+				t.Errorf("workspace entries = %v, %v; want only choice.sh", entries, err)
+			}
+		})
+	}
+}
+
+func TestConfinedBashStartsNestedShellInReadOnlyMount(t *testing.T) {
+	reference := t.TempDir()
+	if err := os.Mkdir(filepath.Join(reference, "notes"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(reference, "notes", "sample.txt"), "sample\n")
+	workspace := openTestWorkspace(t, t.TempDir(),
+		WithMount(WorkspaceMount{HostDir: reference, GuestPath: "/reference"}))
+	bash, err := NewWorkspaceBashTool(genkit.Init(t.Context()), workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := runBashTool(t, bash, `cd /reference/notes && bash -c 'cat sample.txt'`)
+	if out.ExitCode != 0 || out.Content != "sample\n" {
+		t.Errorf("Bash in read-only mount = %+v; want sample.txt contents", out)
+	}
+	out = runBashTool(t, bash, `cd /reference/notes && bash -c 'mkdir -p missing'`)
+	if out.ExitCode == 0 {
+		t.Errorf("Bash in read-only mount = %+v; want mkdir to fail", out)
+	}
+	if _, err := os.Stat(filepath.Join(reference, "notes", "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stat in read-only mount = %v; want no new directory", err)
 	}
 }
 

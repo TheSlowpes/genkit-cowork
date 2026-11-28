@@ -238,13 +238,21 @@ func (w bashWorkspace) Chown(context.Context, string, uint32, uint32, bool) erro
 	return fs.ErrPermission
 }
 
-func (w bashWorkspace) MkdirAll(_ context.Context, name string, mode fs.FileMode) error {
-	if w.readOnly {
-		return fs.ErrPermission
+func (w bashWorkspace) MkdirAll(ctx context.Context, name string, mode fs.FileMode) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	rel, err := bashWorkspacePath(name)
 	if err != nil {
 		return err
+	}
+	if w.readOnly {
+		// gbash ensures its working directory exists when starting a shell.
+		// An existing directory needs no write.
+		if info, err := w.root.Stat(rel); err == nil && info.IsDir() {
+			return nil
+		}
+		return fs.ErrPermission
 	}
 	return w.root.MkdirAll(rel, mode.Perm())
 }

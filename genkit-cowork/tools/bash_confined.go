@@ -120,8 +120,10 @@ func (w *Workspace) NewConfinedBashOperator() (BashOperator, error) {
 	shellOpts := []gbash.Option{
 		gbash.WithRegistry(registry),
 		gbash.WithLimitOverrides(policy.Limits{
-			MaxStdoutBytes: confinedBashOutputLimit,
-			MaxStderrBytes: confinedBashOutputLimit,
+			// gbash can buffer a nested shell's output before forwarding it.
+			// Preserve the first excess byte so the outer capture detects overflow.
+			MaxStdoutBytes: confinedBashOutputLimit + 1,
+			MaxStderrBytes: confinedBashOutputLimit + 1,
 		}),
 		gbash.WithFileSystem(gbash.MountableFileSystem(gbash.MountableFileSystemOptions{
 			WorkingDir: w.guestPath,
@@ -257,8 +259,8 @@ func (o *confinedBashOperator) Exec(ctx context.Context, cmd, cwd string, timeou
 			stopExecution(bashSelect)
 		}
 	})
-	// The observer belongs to the runtime, so give each call its own observer
-	// and cancellation state. The registry and workspace grant are shared.
+	// gbash reuses the session's observer for child shells. Give each tool
+	// call its own counter and stop cause.
 	shell, err := gbash.New(append([]gbash.Option{gbash.WithAnalysisObserver(observer)}, o.shellOpts...)...)
 	if err != nil {
 		return "", -1, fmt.Errorf("initialize confined bash: %w", err)
