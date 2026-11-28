@@ -18,6 +18,4 @@
 
 package tools
 
-import "os"
-
-const workspaceReadFlags = os.O_RDONLY
+const workspaceNonblocking = 0

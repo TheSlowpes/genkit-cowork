@@ -18,9 +18,6 @@
 
 package tools
 
-import (
-	"os"
-	"syscall"
-)
+import "syscall"
 
-const workspaceReadFlags = os.O_RDONLY | syscall.O_NONBLOCK
+const workspaceNonblocking = syscall.O_NONBLOCK
