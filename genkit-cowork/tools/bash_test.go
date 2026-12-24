@@ -17,6 +17,7 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -28,7 +29,7 @@ import (
 )
 
 func TestProcessBashOutput_NoOutput(t *testing.T) {
-	out := processBashOutput("", 0, true)
+	out := processBashOutput("", 0, nil)
 	if out.Content != "(no output)" {
 		t.Fatalf("processBashOutput().Content = %q, want %q", out.Content, "(no output)")
 	}
@@ -42,7 +43,7 @@ func TestProcessBashOutput_Truncates(t *testing.T) {
 		}
 		long += "line"
 	}
-	out := processBashOutput(long, 0, true)
+	out := processBashOutput(long, 0, saveTempOutput)
 	if out.FullOutputPath == "" {
 		t.Fatal("processBashOutput().FullOutputPath is empty, want temp file path")
 	}
@@ -94,9 +95,14 @@ func TestBashHostRetainsFullOutput(t *testing.T) {
 
 func runBashTool(t *testing.T, tool ai.Tool, command string) BashToolOutput {
 	t.Helper()
-	result, err := tool.RunRaw(t.Context(), BashToolInput{Command: command})
+	return runBashToolInput(t, t.Context(), tool, BashToolInput{Command: command})
+}
+
+func runBashToolInput(t *testing.T, ctx context.Context, tool ai.Tool, input BashToolInput) BashToolOutput {
+	t.Helper()
+	result, err := tool.RunRaw(ctx, input)
 	if err != nil {
-		t.Fatalf("run Bash %q: %v", command, err)
+		t.Fatalf("run Bash %q: %v", input.Command, err)
 	}
 	raw, err := json.Marshal(result)
 	if err != nil {

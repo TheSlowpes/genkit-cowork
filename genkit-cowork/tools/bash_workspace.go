@@ -32,11 +32,11 @@ import (
 	gbfs "github.com/ewhauser/gbash/fs"
 )
 
-// bashWorkspace adapts gbash's mount-relative paths to the directory handle
-// held by the operator. gbash's path-backed factory reopens the host directory
-// by name. Here both new sessions and filesystem operations use the same root.
+// bashWorkspace adapts gbash's mount-relative paths to an open directory
+// handle and enforces the mount's access. Each session uses the same root.
 type bashWorkspace struct {
-	root *os.Root
+	root     *os.Root
+	readOnly bool
 }
 
 func (w bashWorkspace) Open(ctx context.Context, name string) (gbfs.File, error) {
@@ -44,6 +44,9 @@ func (w bashWorkspace) Open(ctx context.Context, name string) (gbfs.File, error)
 }
 
 func (w bashWorkspace) OpenFile(ctx context.Context, name string, flags int, mode fs.FileMode) (gbfs.File, error) {
+	if w.readOnly && flags&(os.O_WRONLY|os.O_RDWR|os.O_APPEND|os.O_CREATE|os.O_TRUNC) != 0 {
+		return nil, fs.ErrPermission
+	}
 	file, info, err := w.openFile(ctx, name, flags, mode)
 	if err != nil {
 		return nil, err
@@ -90,7 +93,7 @@ func (w bashWorkspace) Stat(_ context.Context, name string) (fs.FileInfo, error)
 	if err != nil {
 		return nil, err
 	}
-	return w.root.Stat(rel)
+	return bashGuestInfo(w.root.Stat(rel))
 }
 
 func (w bashWorkspace) Lstat(_ context.Context, name string) (fs.FileInfo, error) {
@@ -98,7 +101,47 @@ func (w bashWorkspace) Lstat(_ context.Context, name string) (fs.FileInfo, error
 	if err != nil {
 		return nil, err
 	}
-	return w.root.Lstat(rel)
+	return bashGuestInfo(w.root.Lstat(rel))
+}
+
+// bashGuestInfo translates ownership for gbash's virtual permission checks.
+// The host still checks every operation through os.Root with its original modes.
+func bashGuestInfo(info fs.FileInfo, err error) (fs.FileInfo, error) {
+	if err != nil {
+		return nil, err
+	}
+	owner, ok := gbfs.OwnershipFromFileInfo(info)
+	if !ok {
+		return info, nil
+	}
+	return bashGuestFileInfo{
+		FileInfo: info,
+		owner: gbfs.FileOwnership{
+			UID: bashGuestID(owner.UID, uint32(os.Geteuid()), gbfs.DefaultOwnerUID),
+			GID: bashGuestID(owner.GID, uint32(os.Getegid()), gbfs.DefaultOwnerGID),
+		},
+	}, nil
+}
+
+// Swap IDs so an unrelated host account with the guest ID stays distinct.
+func bashGuestID(id, host, guest uint32) uint32 {
+	switch id {
+	case host:
+		return guest
+	case guest:
+		return host
+	default:
+		return id
+	}
+}
+
+type bashGuestFileInfo struct {
+	fs.FileInfo
+	owner gbfs.FileOwnership
+}
+
+func (i bashGuestFileInfo) Ownership() (gbfs.FileOwnership, bool) {
+	return i.owner, true
 }
 
 func (w bashWorkspace) ReadDir(ctx context.Context, name string) ([]fs.DirEntry, error) {
@@ -127,7 +170,7 @@ func (w bashWorkspace) ReadDir(ctx context.Context, name string) ([]fs.DirEntry,
 		}
 		// DirEntry.Info from os.File.ReadDir can stat by pathname later.
 		// Capture metadata through the opened directory instead.
-		info, err := dir.Lstat(name)
+		info, err := bashGuestInfo(dir.Lstat(name))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -203,6 +246,9 @@ func (w bashWorkspace) Realpath(ctx context.Context, name string) (string, error
 }
 
 func (w bashWorkspace) Symlink(_ context.Context, target, name string) error {
+	if w.readOnly {
+		return fs.ErrPermission
+	}
 	if path.IsAbs(filepath.ToSlash(target)) || filepath.VolumeName(target) != "" {
 		return fs.ErrPermission
 	}
@@ -214,6 +260,9 @@ func (w bashWorkspace) Symlink(_ context.Context, target, name string) error {
 }
 
 func (w bashWorkspace) Link(_ context.Context, oldName, newName string) error {
+	if w.readOnly {
+		return fs.ErrPermission
+	}
 	oldRel, err := bashWorkspacePath(oldName)
 	if err != nil {
 		return err
@@ -229,15 +278,29 @@ func (w bashWorkspace) Chown(context.Context, string, uint32, uint32, bool) erro
 	return fs.ErrPermission
 }
 
-func (w bashWorkspace) MkdirAll(_ context.Context, name string, mode fs.FileMode) error {
+func (w bashWorkspace) MkdirAll(ctx context.Context, name string, mode fs.FileMode) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	rel, err := bashWorkspacePath(name)
 	if err != nil {
 		return err
+	}
+	if w.readOnly {
+		// gbash ensures its working directory exists when starting a shell.
+		// An existing directory needs no write.
+		if info, err := w.root.Stat(rel); err == nil && info.IsDir() {
+			return nil
+		}
+		return fs.ErrPermission
 	}
 	return w.root.MkdirAll(rel, mode.Perm())
 }
 
 func (w bashWorkspace) Remove(_ context.Context, name string, recursive bool) error {
+	if w.readOnly {
+		return fs.ErrPermission
+	}
 	rel, err := bashWorkspacePath(name)
 	if err != nil {
 		return err
@@ -249,6 +312,9 @@ func (w bashWorkspace) Remove(_ context.Context, name string, recursive bool) er
 }
 
 func (w bashWorkspace) Rename(_ context.Context, oldName, newName string) error {
+	if w.readOnly {
+		return fs.ErrPermission
+	}
 	oldRel, err := bashWorkspacePath(oldName)
 	if err != nil {
 		return err
@@ -308,7 +374,7 @@ func (f bashWorkspaceFile) Seek(offset int64, whence int) (int64, error) {
 
 func (f bashWorkspaceFile) Stat() (fs.FileInfo, error) {
 	info, err := f.file.Stat()
-	return info, bashWorkspaceFileError(err)
+	return bashGuestInfo(info, bashWorkspaceFileError(err))
 }
 
 func (f bashWorkspaceFile) Close() error {

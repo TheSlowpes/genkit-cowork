@@ -102,15 +102,15 @@ func NewReadTool(g *genkit.Genkit, cwd string, opts ...ReadToolOption) ai.Tool {
 	})
 }
 
-// NewWorkspaceReadTool registers read with read-only access to the workspace.
+// NewWorkspaceReadTool registers read with read-only access to workspace mounts.
 // It accepts workspace-relative and guest absolute file paths.
 func NewWorkspaceReadTool(g *genkit.Genkit, workspace *Workspace) ai.Tool {
 	return defineReadTool(g, workspace.pathDescription(), func(ctx *ai.ToolContext, input ReadToolInput) (*ai.MultipartToolResponse, error) {
-		rel, err := workspace.resolve(input.Path)
+		mount, rel, err := workspace.resolve(input.Path, false)
 		if err != nil {
 			return nil, fmt.Errorf("cannot read file: %w", err)
 		}
-		buffer, err := readWorkspaceFile(ctx, workspace.root, rel)
+		buffer, err := readWorkspaceFile(ctx, mount.root, rel)
 		if err != nil {
 			return nil, fmt.Errorf("cannot read file: %w", err)
 		}

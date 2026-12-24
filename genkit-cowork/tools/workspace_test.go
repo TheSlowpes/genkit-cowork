@@ -144,6 +144,151 @@ func TestFilesystemToolsShareWorkspace(t *testing.T) {
 	}
 }
 
+func TestFilesystemToolsRespectMountGrants(t *testing.T) {
+	mainDir, referenceDir, outputDir := t.TempDir(), t.TempDir(), t.TempDir()
+	writeTestFile(t, filepath.Join(referenceDir, "notes.txt"), "reference")
+	writeTestFile(t, filepath.Join(outputDir, "notes.txt"), "draft")
+	workspace := openTestWorkspace(t, mainDir, WithGuestPath("/project"),
+		WithMount(WorkspaceMount{HostDir: referenceDir, GuestPath: "/shared/reference"}),
+		WithMount(WorkspaceMount{HostDir: outputDir, GuestPath: "/shared/output", Writable: true}),
+	)
+	g := genkit.Init(t.Context())
+	if _, err := FilesystemTools(g, workspace); err != nil {
+		if strings.HasPrefix(err.Error(), "confined bash is not supported on ") {
+			t.Skip(err)
+		}
+		t.Fatal(err)
+	}
+	bash, find, read := genkit.LookupTool(g, "bash"), genkit.LookupTool(g, "find"), genkit.LookupTool(g, "read")
+	edit, write := genkit.LookupTool(g, "edit"), genkit.LookupTool(g, "write")
+
+	const referencePath = "/shared/reference/notes.txt"
+	got := runBashTool(t, bash, `cd /shared/reference && printf '%s\n' "$PWD/notes.txt" && cat notes.txt`)
+	if got.ExitCode != 0 || strings.TrimSpace(got.Content) != referencePath+"\nreference" {
+		t.Fatalf("bash = %+v, want guest path and reference content", got)
+	}
+	assertFindResult(t, find, FindToolInput{Path: path.Dir(referencePath)}, path.Dir(referencePath), []string{"notes.txt"})
+	if out, err := read.RunRaw(t.Context(), ReadToolInput{Path: referencePath}); err != nil || out != "1: reference" {
+		t.Fatalf("read = %q, %v; want reference content", out, err)
+	}
+
+	for _, script := range []string{
+		`printf changed > /shared/reference/notes.txt`,
+		`printf changed >> /shared/reference/notes.txt`,
+		`touch /shared/reference/notes.txt`,
+		`mkdir /shared/reference/new`,
+		`rm /shared/reference/notes.txt`,
+		`mv /shared/reference/notes.txt /shared/reference/renamed.txt`,
+	} {
+		if got := runBashTool(t, bash, script); got.ExitCode == 0 || strings.Contains(got.Content, referenceDir) {
+			t.Errorf("bash %q = %+v, want rejection without a host path", script, got)
+		}
+	}
+	if _, err := edit.RunRaw(t.Context(), EditToolInput{Path: referencePath, OldText: "reference", NewText: "changed"}); err == nil {
+		t.Error("edit accepted a read-only mount")
+	}
+	for _, name := range []string{referencePath, "/shared/reference/new/note.txt"} {
+		if _, err := write.RunRaw(t.Context(), WriteToolInput{Path: name, Content: "changed"}); err == nil {
+			t.Errorf("write accepted %q", name)
+		}
+	}
+	if content, err := os.ReadFile(filepath.Join(referenceDir, "notes.txt")); err != nil || string(content) != "reference" {
+		t.Fatalf("read-only host file = %q, %v; want original content", content, err)
+	}
+	if entries, err := os.ReadDir(referenceDir); err != nil || len(entries) != 1 {
+		t.Fatalf("read-only host directory = %v, %v; want one entry", entries, err)
+	}
+
+	const outputPath = "/shared/output/notes.txt"
+	if _, err := edit.RunRaw(t.Context(), EditToolInput{Path: outputPath, OldText: "draft", NewText: "final\n"}); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := write.RunRaw(t.Context(), WriteToolInput{Path: "/shared/output/new/file.txt", Content: "new\n"}); err != nil ||
+		out != "Successfully wrote 4 bytes to /shared/output/new/file.txt" {
+		t.Fatalf("write = %q, %v; want byte count and guest path", out, err)
+	}
+	got = runBashTool(t, bash, `printf 'bash\n' >> /shared/output/notes.txt && cat /shared/output/notes.txt /shared/output/new/file.txt`)
+	if got.ExitCode != 0 || strings.TrimSpace(got.Content) != "final\nbash\nnew" {
+		t.Fatalf("bash = %+v, want changes from edit, write and bash", got)
+	}
+	if out, err := read.RunRaw(t.Context(), ReadToolInput{Path: outputPath}); err != nil || out != "1: final\n2: bash\n3: " {
+		t.Fatalf("read = %q, %v; want changes from edit and bash", out, err)
+	}
+
+	other := genkit.Init(t.Context())
+	if _, err := FilesystemTools(other, openTestWorkspace(t, mainDir, WithGuestPath("/project"))); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	writeTestFile(t, filepath.Join(outside, "notes.txt"), "outside")
+	for _, tc := range []struct {
+		g           *genkit.Genkit
+		file, dir   string
+		bashCommand string
+	}{
+		{other, referencePath, path.Dir(referencePath), "cat " + referencePath},
+		{g, filepath.Join(outside, "notes.txt"), outside, `cat /outside/notes.txt`},
+		{g, "/shared/reference-other/notes.txt", "/shared/reference-other", `cat /shared/reference-other/notes.txt`},
+	} {
+		if got := runBashTool(t, genkit.LookupTool(tc.g, "bash"), tc.bashCommand); got.ExitCode == 0 {
+			t.Errorf("bash read %q without a grant", tc.file)
+		}
+		if _, err := genkit.LookupTool(tc.g, "find").RunRaw(t.Context(), FindToolInput{Path: tc.dir}); err == nil {
+			t.Errorf("find searched %q without a grant", tc.dir)
+		}
+		if _, err := genkit.LookupTool(tc.g, "read").RunRaw(t.Context(), ReadToolInput{Path: tc.file}); err == nil {
+			t.Errorf("read opened %q without a grant", tc.file)
+		}
+		if _, err := genkit.LookupTool(tc.g, "edit").RunRaw(t.Context(), EditToolInput{Path: tc.file, OldText: "reference", NewText: "changed"}); err == nil {
+			t.Errorf("edit changed %q without a grant", tc.file)
+		}
+		if _, err := genkit.LookupTool(tc.g, "write").RunRaw(t.Context(), WriteToolInput{Path: tc.file, Content: "changed"}); err == nil {
+			t.Errorf("write changed %q without a grant", tc.file)
+		}
+	}
+	if _, err := write.RunRaw(t.Context(), WriteToolInput{Path: "shared/reference/notes.txt", Content: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := read.RunRaw(t.Context(), ReadToolInput{Path: "/project/shared/reference/notes.txt"}); err != nil || out != "1: local" {
+		t.Fatalf("read = %q, %v; want relative write in the main workspace", out, err)
+	}
+	if out, err := read.RunRaw(t.Context(), ReadToolInput{Path: referencePath}); err != nil || out != "1: reference" {
+		t.Fatalf("read = %q, %v; want original reference content", out, err)
+	}
+}
+
+func TestWorkspaceMountConfiguration(t *testing.T) {
+	hostDir := t.TempDir()
+	for _, tc := range []struct {
+		name   string
+		mounts []WorkspaceMount
+	}{
+		{"missing host dir", []WorkspaceMount{{GuestPath: "/reference"}}},
+		{"nonexistent host dir", []WorkspaceMount{{HostDir: filepath.Join(hostDir, "missing"), GuestPath: "/reference"}}},
+		{"relative guest path", []WorkspaceMount{{HostDir: hostDir, GuestPath: "reference"}}},
+		{"nested in workspace", []WorkspaceMount{{HostDir: hostDir, GuestPath: "/workspace/reference"}}},
+		{"duplicate mounts", []WorkspaceMount{{HostDir: hostDir, GuestPath: "/ref"}, {HostDir: hostDir, GuestPath: "/ref"}}},
+		{"mount contains another", []WorkspaceMount{{HostDir: hostDir, GuestPath: "/ref/data"}, {HostDir: hostDir, GuestPath: "/ref"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opts []WorkspaceOption
+			for _, mount := range tc.mounts {
+				opts = append(opts, WithMount(mount))
+			}
+			if w, err := NewWorkspace(hostDir, opts...); err == nil {
+				_ = w.Close()
+				t.Fatal("NewWorkspace accepted an invalid mount configuration")
+			}
+		})
+	}
+
+	w := openTestWorkspace(t, hostDir, WithMount(WorkspaceMount{HostDir: t.TempDir(), GuestPath: "/tmp/reference"}))
+	g := genkit.Init(t.Context())
+	if _, err := FilesystemTools(g, w); err == nil || genkit.LookupTool(g, "read") != nil {
+		t.Fatalf("FilesystemTools registered tools with a reserved guest path: %v", err)
+	}
+}
+
 func TestFilesystemToolsDoesNotRegisterWithoutWorkspace(t *testing.T) {
 	g := genkit.Init(t.Context())
 	if set, err := FilesystemTools(g, nil); err == nil || len(set) != 0 {

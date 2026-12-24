@@ -113,20 +113,25 @@ rm notes/remove.txt
 	if err := operator.root.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened := newTestConfinedBashOperator(t, workspace)
-	tool = NewBashTool(genkit.Init(t.Context()), workspace, WithCustomBashOperator(reopened))
-	out = runBashTool(t, tool, `
+	reopened := openTestWorkspace(t, workspace)
+	g := genkit.Init(t.Context())
+	if _, err := FilesystemTools(g, reopened); err != nil {
+		t.Fatal(err)
+	}
+	out = runBashTool(t, genkit.LookupTool(g, "bash"), `
 set -e
 cd notes
 pwd
 ls
-find /workspace/notes -type f
 cat final.txt
 `)
-	want := "/workspace/notes\nfinal.txt\n/workspace/notes/final.txt\nedited\n"
+	want := "/workspace/notes\nfinal.txt\nedited\n"
 	if out.ExitCode != 0 || out.Content != want {
 		t.Fatalf("reopened workspace = %+v, want %q", out, want)
 	}
+	assertFindResult(t, genkit.LookupTool(g, "find"), FindToolInput{
+		Path: "/workspace/notes", Pattern: "*.txt",
+	}, "/workspace/notes", []string{"final.txt"})
 }
 
 func newTestConfinedBashOperator(t *testing.T, workspace string) *confinedBashOperator {
@@ -311,31 +316,10 @@ func TestConfinedBashOutputAndCancellation(t *testing.T) {
 		t.Errorf("confined Bash output = %+v, want %q", out, want)
 	}
 
-	out = runBashTool(t, tool, `printf '%s\n' {1..2200}`)
-	if out.ExitCode != 0 || out.FullOutputPath != "" || !strings.Contains(out.Content, "Showing lines") {
-		t.Fatalf("large confined Bash output: exit=%d, path=%q, content length=%d", out.ExitCode, out.FullOutputPath, len(out.Content))
-	}
-
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, _, err := operator.Exec(ctx, "touch canceled.txt", workspace, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled command error = %v, want context.Canceled", err)
-	}
-}
-
-func TestConfinedBashCaptureLimit(t *testing.T) {
-	workspace := t.TempDir()
-	operator := newTestConfinedBashOperator(t, workspace)
-	const streamLimit = 1 << 20
-	if err := os.WriteFile(filepath.Join(workspace, "fill.txt"), []byte(strings.Repeat("x", streamLimit)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	out, exit, err := operator.Exec(t.Context(),
-		`cat fill.txt; printf 'stderr marker\n' >&2; printf 'overflow\n'`, workspace, nil)
-	wantTail := "stderr marker\n\n\n[Output incomplete: the interpreter capture limit was exceeded.]"
-	if err != nil || exit != 0 || len(out) != streamLimit+len(wantTail) || !strings.HasSuffix(out, wantTail) {
-		t.Fatalf("confined Bash capture: exit=%d, err=%v, length=%d, tail=%q", exit, err, len(out), out[max(0, len(out)-100):])
 	}
 }
 

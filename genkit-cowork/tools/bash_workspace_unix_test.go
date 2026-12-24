@@ -23,7 +23,20 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	gbfs "github.com/ewhauser/gbash/fs"
 )
+
+func TestBashGuestID(t *testing.T) {
+	const guest = gbfs.DefaultOwnerUID
+	for _, host := range []uint32{501, 1001, guest} {
+		for id, want := range map[uint32]uint32{host: guest, guest: host, 42: 42} {
+			if got := bashGuestID(id, host, guest); got != want {
+				t.Errorf("host %d: guest ID for %d = %d, want %d", host, id, got, want)
+			}
+		}
+	}
+}
 
 func TestBashWorkspaceLchtimesCanceled(t *testing.T) {
 	root, err := os.OpenRoot(t.TempDir())

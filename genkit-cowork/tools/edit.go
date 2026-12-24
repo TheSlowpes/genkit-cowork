@@ -101,15 +101,15 @@ func NewEditTool(g *genkit.Genkit, cwd string, opts ...EditToolOption) ai.Tool {
 	})
 }
 
-// NewWorkspaceEditTool registers the edit tool for an existing file in the
-// workspace. It accepts relative paths and absolute paths under the guest mount.
+// NewWorkspaceEditTool registers edit for existing files in writable mounts.
+// It accepts workspace-relative and guest absolute paths.
 func NewWorkspaceEditTool(g *genkit.Genkit, workspace *Workspace) ai.Tool {
 	return defineEditTool(g, workspace.pathDescription(), func(ctx *ai.ToolContext, input EditToolInput) (EditToolOutput, error) {
-		name, err := workspace.resolve(input.Path)
+		mount, name, err := workspace.resolve(input.Path, true)
 		if err != nil {
 			return EditToolOutput{}, fmt.Errorf("cannot access file: %w", err)
 		}
-		return editFile(ctx, input, name, workspaceFileOperator{root: workspace.root})
+		return editFile(ctx, input, name, workspaceFileOperator{root: mount.root})
 	})
 }
 
