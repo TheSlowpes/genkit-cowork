@@ -27,3 +27,8 @@ import (
 func NewConfinedBashOperator(workspace string) (BashOperator, error) {
 	return nil, fmt.Errorf("confined bash is not supported on %s", runtime.GOOS)
 }
+
+// NewConfinedBashOperator is unavailable outside Linux and macOS.
+func (w *Workspace) NewConfinedBashOperator() (BashOperator, error) {
+	return NewConfinedBashOperator("")
+}

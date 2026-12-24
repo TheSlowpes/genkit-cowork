@@ -97,22 +97,40 @@ func NewReadTool(g *genkit.Genkit, cwd string, opts ...ReadToolOption) ai.Tool {
 		opt(&options)
 	}
 
+	return defineReadTool(g, "", func(ctx *ai.ToolContext, input ReadToolInput) (*ai.MultipartToolResponse, error) {
+		return handleRead(ctx, input, cwd, &options)
+	})
+}
+
+// NewWorkspaceReadTool registers read with read-only access to the workspace.
+// It accepts workspace-relative and guest absolute file paths.
+func NewWorkspaceReadTool(g *genkit.Genkit, workspace *Workspace) ai.Tool {
+	return defineReadTool(g, workspace.pathDescription(), func(ctx *ai.ToolContext, input ReadToolInput) (*ai.MultipartToolResponse, error) {
+		rel, err := workspace.resolve(input.Path)
+		if err != nil {
+			return nil, fmt.Errorf("cannot read file: %w", err)
+		}
+		buffer, err := readWorkspaceFile(ctx, workspace.root, rel)
+		if err != nil {
+			return nil, fmt.Errorf("cannot read file: %w", err)
+		}
+		if mimeType := media.DetectImageMimeTypeFromBytes(buffer); mimeType != "" {
+			return renderReadImage(ctx, buffer, mimeType, true)
+		}
+		return renderReadText(ctx, buffer, input)
+	})
+}
+
+func defineReadTool(g *genkit.Genkit, pathDescription string, handler func(*ai.ToolContext, ReadToolInput) (*ai.MultipartToolResponse, error)) ai.Tool {
 	description := fmt.Sprintf(
 		"Read the contents of a file. Supports text files and images (jpg, png, gif, webp). "+
 			"Images are sent as attachments. For text files, output is truncated to %d lines or %s "+
 			"(whichever is hit first). Use offset/limit for large files. When you need the full file, "+
-			"continue with offset until complete.",
-		DefaultMaxLines, FormatSize(DefaultMaxBytes),
+			"continue with offset until complete.%s",
+		DefaultMaxLines, FormatSize(DefaultMaxBytes), pathDescription,
 	)
 
-	return genkit.DefineMultipartTool(
-		g,
-		"read",
-		description,
-		func(ctx *ai.ToolContext, input ReadToolInput) (*ai.MultipartToolResponse, error) {
-			return handleRead(ctx, input, cwd, &options)
-		},
-	)
+	return genkit.DefineMultipartTool(g, "read", description, handler)
 }
 
 // handleRead contains the core logic for the read tool, separated from the
@@ -151,7 +169,10 @@ func handleImageRead(ctx context.Context, absolutePath, mimeType string, ops Rea
 	if err != nil {
 		return nil, fmt.Errorf("failed to read image file: %w", err)
 	}
+	return renderReadImage(ctx, buffer, mimeType, autoResize)
+}
 
+func renderReadImage(ctx context.Context, buffer []byte, mimeType string, autoResize bool) (*ai.MultipartToolResponse, error) {
 	if autoResize {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("operation cancelled")
@@ -198,7 +219,10 @@ func handleTextRead(ctx context.Context, absolutePath string, input ReadToolInpu
 	if err != nil {
 		return nil, fmt.Errorf("failed to read file: %w", err)
 	}
+	return renderReadText(ctx, buffer, input)
+}
 
+func renderReadText(ctx context.Context, buffer []byte, input ReadToolInput) (*ai.MultipartToolResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("operation cancelled")
 	}
@@ -225,8 +249,7 @@ func handleTextRead(ctx context.Context, absolutePath string, input ReadToolInpu
 	hasUserLimit := input.Limit > 0
 
 	if hasUserLimit {
-		endLine := startLine + input.Limit
-		endLine = min(endLine, totalFileLines) // don't go past end of file
+		endLine := startLine + min(input.Limit, totalFileLines-startLine)
 		selectedLines = allLines[startLine:endLine]
 		userLimitedLines = endLine - startLine
 	} else {
