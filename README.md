@@ -365,6 +365,25 @@ Each `SessionMessage` stores `MessageID`, `Origin`, `Kind`, `Content`, and `Time
 - `examples/pgvector/main.go` shows pgvector wiring for session memory only by wrapping the Genkit PostgreSQL plugin as a `memory.VectorBackend` and plugging it into `memory.NewVectorOperator`.
 - `examples/tui-chat/main.go` wires tools, flows, memory, and reply delivery into a terminal chat. Set `READ_ONLY=1` to restrict the agent to only the `find` and `read` tools.
 
+### Choose a role for terminal chat
+
+Create a trusted directory with one nonblank Markdown file named `instructions.md`.
+With `GEMINI_API_KEY` set, run:
+
+```sh
+mkdir reviewer
+printf '%s\n' 'You review Go code. Lead with the most important finding.' > reviewer/instructions.md
+AGENT_DIR=./reviewer READ_ONLY=1 task dev
+```
+
+The TUI reads the file once at startup. If `AGENT_DIR` is unset or empty, it uses
+its built-in prompt and ignores local definitions. Selecting a role leaves the
+working directory, tool permissions, session history location and heartbeat unchanged.
+
+Other hosts can import `github.com/TheSlowpes/genkit-cowork/genkit-cowork/workspace`,
+call `workspace.Load(dir)` and pass the returned `Definition.Instructions` to
+`flows.BuildSystemPrompt` as `CustomPrompt`.
+
 ## Skills
 
 Skills are domain-specific knowledge modules discovered from a directory of `SKILL.md` files. The skills system is implemented as a Genkit plugin.
