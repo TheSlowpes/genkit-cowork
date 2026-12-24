@@ -14,7 +14,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Package workspace loads a trusted role and optional context chosen by the host.
+// Package workspace loads a trusted role and optional context, and checks chat
+// settings against host policy.
 package workspace
 
 import (
@@ -30,6 +31,7 @@ import (
 type Definition struct {
 	// Instructions contains the Markdown for flows.SystemPromptOptions.CustomPrompt.
 	Instructions string
+	Settings     Settings
 	// ContextFiles holds direct Markdown documents in ascending filename order.
 	ContextFiles []flows.ContextFile
 }
@@ -41,7 +43,7 @@ type loadOptions struct {
 	contextLimit int64
 }
 
-// Load reads instructions.md and optional context/*.md from dir.
+// Load reads instructions.md and optional agent.yaml and context/*.md from dir.
 // Use "." to explicitly select the current directory.
 func Load(dir string, opts ...LoadOption) (Definition, error) {
 	options := loadOptions{contextLimit: DefaultContextByteLimit}
@@ -64,5 +66,9 @@ func Load(dir string, opts ...LoadOption) (Definition, error) {
 	if err != nil {
 		return Definition{}, err
 	}
-	return Definition{Instructions: instructions, ContextFiles: files}, nil
+	settings, err := loadSettings(filepath.Join(dir, "agent.yaml"))
+	if err != nil {
+		return Definition{}, err
+	}
+	return Definition{Instructions: instructions, ContextFiles: files, Settings: settings}, nil
 }

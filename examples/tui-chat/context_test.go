@@ -46,11 +46,12 @@ func TestChatContext(t *testing.T) {
 	}
 	const role = "Review claims."
 	write("instructions.md", role)
+	write("agent.yaml", "tools: []")
 	write("context/20-privacy.md", "Remove names.")
 	write("context/10-policy.md", "Check policy numbers.")
 	write("context/notes.txt", "Ignore this.")
 	write("context/nested.md/more.md", "Ignore this.")
-	prompt, err := chatPrompt(dir, true)
+	def, err := chatDefinition(dir, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,6 +63,9 @@ func TestChatContext(t *testing.T) {
 			t.Fatal("missing system prompt")
 		}
 		text := req.Messages[0].Text()
+		if len(req.Tools) != 0 || !strings.Contains(text, "No tools are available.") {
+			t.Errorf("expected chat without tools, got %v and %q", req.Tools, text)
+		}
 		const first = "## 10-policy.md\n\nCheck policy numbers."
 		const second = "## 20-privacy.md\n\nRemove names."
 		if !strings.HasPrefix(text, role) || strings.Count(text, first) != 1 || strings.Count(text, second) != 1 ||
@@ -74,9 +78,11 @@ func TestChatContext(t *testing.T) {
 		memory.WithTenantID(tenantID),
 		memory.WithCustomSessionOperator(memory.NewFileSessionOperator(t.TempDir(), tenantID)),
 	)
-	flow := flows.NewHandleMessageFlow(g, store,
-		flows.WithCustomAgentConfig(flows.AgentLoopConfig{Model: "test/claims", SystemPrompt: prompt}),
-	)
+	cfg, err := def.ChatConfig(g, flows.AgentLoopConfig{Model: "test/claims", Tools: []string{"read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	flow := flows.NewHandleMessageFlow(g, store, flows.WithCustomAgentConfig(cfg))
 	for range 2 {
 		_, err := flow.Run(ctx, &flows.HandleMessageInput{
 			SessionID: sessionID,
@@ -102,7 +108,7 @@ func TestChatContext(t *testing.T) {
 		}
 	}
 	write("context/large.md", strings.Repeat("x", 64<<10))
-	if _, err := chatPrompt(dir, true); err == nil || !strings.Contains(err.Error(), "large.md") {
+	if _, err := chatDefinition(dir, true); err == nil || !strings.Contains(err.Error(), "large.md") {
 		t.Fatalf("want startup error naming large.md, got %v", err)
 	}
 }

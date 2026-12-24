@@ -18,6 +18,8 @@ package flows
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -148,6 +150,10 @@ func (r *agentLoopRecorder) wrapTool(ctx context.Context, params *ai.ToolParams,
 	}
 	if toolName == "" && params != nil && params.Tool != nil {
 		toolName = params.Tool.Name()
+	}
+	// Genkit can resolve registered tools even when absent from the model request.
+	if allowed := r.config.Tools; allowed != nil && !slices.Contains(allowed, toolName) {
+		return nil, fmt.Errorf("tool %q is not permitted by the agent configuration", toolName)
 	}
 
 	startEvent, _ := emitIfBus(r.bus, ctx, ToolExecutionStart, ToolExecutionContext{

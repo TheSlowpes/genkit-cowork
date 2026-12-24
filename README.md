@@ -380,9 +380,29 @@ The TUI reads the file once at startup. If `AGENT_DIR` is unset or empty, it use
 its built-in prompt and ignores local definitions. Selecting a role leaves the
 working directory, tool permissions, session history location and heartbeat unchanged.
 
-Other hosts can import `github.com/TheSlowpes/genkit-cowork/genkit-cowork/workspace`,
-call `workspace.Load(dir)` and pass the returned `Definition.Instructions` to
-`flows.BuildSystemPrompt` as `CustomPrompt`.
+### Restrict chat with agent.yaml
+
+Save this optional file as `reviewer/agent.yaml` and run `AGENT_DIR=./reviewer READ_ONLY=1 task dev`.
+Ask the reviewer to find Go files. It can list matches but cannot read their contents.
+
+```yaml
+model: googleai/gemini-2.5-pro
+maxTurns: 3
+tools: [find]
+```
+
+Omitted settings inherit the TUI defaults: `googleai/gemini-2.5-flash`, 20 tool
+call iterations and all tools the host permits. The TUI also allows the Pro
+model shown above. `maxTurns` must be a positive integer. `READ_ONLY=1` limits
+selection to `find` and `read`, even if other tools are registered. Use `tools: []`
+to disable all chat tools. Unknown keys and forbidden selections stop startup.
+The file cannot register tools, grant filesystem access or configure credentials.
+
+Other hosts can import `github.com/TheSlowpes/genkit-cowork/genkit-cowork/workspace`
+and call `workspace.Load(dir)`. After registering models and tools, call
+`def.ChatConfig(g, defaults, additionalModels...)` with a `flows.AgentLoopConfig`
+whose `Tools` list contains only approved names. Pass the result to
+`flows.WithCustomAgentConfig`. The host controls per-message overrides.
 
 ### Add team guidance
 
@@ -402,7 +422,8 @@ and other extensions. The session stores only the conversation.
 The TUI and `workspace.Load` default to **65,536 bytes** across all context file
 contents, excluding filenames, headings and `instructions.md`. The exact limit
 is allowed. Unreadable files, symbolic links named `*.md` and excess bytes
-stop startup with the offending path. Hosts can set a different limit and pass
+stop startup with the offending path. `def.ChatConfig` includes context automatically.
+Hosts that build their own prompt can set a different limit and pass
 `def.ContextFiles` to `flows.SystemPromptOptions.ContextFiles`:
 
 ```go

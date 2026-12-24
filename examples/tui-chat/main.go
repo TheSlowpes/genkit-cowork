@@ -32,6 +32,7 @@
 //
 // Write the role in reviewer/instructions.md. Add a rule in reviewer/context/team.md
 // and ask which rule applies. Context files share a 64 KiB limit.
+// Add "tools: [find]" to reviewer/agent.yaml to restrict chat to file discovery.
 package main
 
 import (
@@ -90,17 +91,11 @@ func (h *tuiChannelHandler) Acknowledge(_ context.Context, _ *flows.AcknowledgeI
 	return nil
 }
 
-func chatPrompt(dir string, readOnly bool) (ai.PromptFn, error) {
+func chatDefinition(dir string, readOnly bool) (workspace.Definition, error) {
 	var instructions string
-	var files []flows.ContextFile
 	switch {
 	case dir != "":
-		def, err := workspace.Load(dir, workspace.WithContextByteLimit(64<<10))
-		if err != nil {
-			return nil, err
-		}
-		instructions = def.Instructions
-		files = def.ContextFiles
+		return workspace.Load(dir, workspace.WithContextByteLimit(64<<10))
 	case readOnly:
 		instructions = "You are a helpful assistant running in a terminal. " +
 			"You have access to find and read tools only. " +
@@ -110,17 +105,15 @@ func chatPrompt(dir string, readOnly bool) (ai.PromptFn, error) {
 			"You have access to bash, find, read, edit, write, and memory search tools. " +
 			"Be concise."
 	}
-	return flows.BuildSystemPrompt(flows.SystemPromptOptions{
-		CustomPrompt: instructions,
-		ContextFiles: files,
-	}), nil
+	return workspace.Definition{Instructions: instructions}, nil
 }
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	readOnly := readOnlyMode()
-	prompt, err := chatPrompt(os.Getenv("AGENT_DIR"), readOnly)
+	dir := os.Getenv("AGENT_DIR")
+	def, err := chatDefinition(dir, readOnly)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "AGENT_DIR: %v\n", err)
 		os.Exit(1)
@@ -169,10 +162,18 @@ func main() {
 	// 4. Build the chat configuration. Heartbeat has its own prompt and turn limit.
 	// MaxTurns is forwarded to Genkit's automatic tool loop as a safety bound.
 	agentCfg := flows.AgentLoopConfig{
-		Model:        model,
-		Tools:        agentTools,
-		MaxTurns:     maxTurns,
-		SystemPrompt: prompt,
+		Model:    model,
+		Tools:    agentTools,
+		MaxTurns: maxTurns,
+	}
+	if dir == "" {
+		agentCfg.SystemPrompt = flows.BuildSystemPrompt(flows.SystemPromptOptions{CustomPrompt: def.Instructions})
+	} else {
+		agentCfg, err = def.ChatConfig(g, agentCfg, "googleai/gemini-2.5-pro")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "AGENT_DIR: %v\n", err)
+			os.Exit(1)
+		}
 	}
 
 	// 5. Set up the TUI channel handler and SendReply flow.
@@ -227,9 +228,9 @@ func main() {
 
 	// 8. Run the TUI read-eval-print loop.
 	fmt.Println("=== genkit-cowork TUI Chat ===")
-	fmt.Printf("Model: %s  |  Type your message and press Enter. Ctrl-C to quit.\n\n", model)
+	fmt.Printf("Model: %s  |  Type your message and press Enter. Ctrl-C to quit.\n\n", agentCfg.Model)
 	if readOnly {
-		fmt.Println("READ_ONLY enabled: only find and read tools are available.")
+		fmt.Println("READ_ONLY enabled: only find and read tools are permitted.")
 		fmt.Println()
 	}
 

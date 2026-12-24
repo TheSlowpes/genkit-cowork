@@ -30,7 +30,9 @@ const defaultCoworkMaxTurns = 50
 
 // AgentLoopConfig configures model/tool behavior for each loop run.
 type AgentLoopConfig struct {
-	Model        string      `json:"model,omitempty"`
+	Model string `json:"model,omitempty"`
+	// Tools lists the tools to advertise and permit. An explicit empty slice
+	// denies all calls. Nil leaves tool policy to Genkit and host middleware.
 	Tools        []string    `json:"tools,omitempty"`
 	SystemPrompt ai.PromptFn `json:"-"`
 	MaxTurns     int         `json:"maxTurns,omitempty"`
