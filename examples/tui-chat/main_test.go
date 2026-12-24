@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/genkit"
@@ -29,6 +30,111 @@ import (
 	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/flows"
 	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/memory"
 )
+
+type reviewInbox struct {
+	tuiChannelHandler
+	replies []*flows.SendReplyInput
+}
+
+func (r *reviewInbox) SendReply(_ context.Context, input *flows.SendReplyInput) error {
+	r.replies = append(r.replies, input)
+	return nil
+}
+
+func TestTUIReview(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	const review = "Check overdue tasks."
+	for name, body := range map[string]string{
+		"instructions.md": "Help with tasks.",
+		"heartbeat.md":    review,
+		"agent.yaml":      "tools: [read]\nheartbeat: {interval: 2m, enabled: false}",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	def, err := chatDefinition(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := genkit.Init(ctx)
+	store := memory.NewSession(memory.WithTenantID(tenantID),
+		memory.WithCustomSessionOperator(memory.NewFileSessionOperator(t.TempDir(), tenantID)))
+	inbox := &reviewInbox{}
+	reply := flows.NewSendReplyFlow(g, map[memory.MessageOrigin]flows.ChannelHandler{memory.UIMessage: inbox})
+	if h, err := tuiHeartbeat(ctx, g, store, def, reply); err != nil || h != nil {
+		t.Fatalf("disabled heartbeat created a runner: %v, %v", h, err)
+	}
+	def.Settings.Heartbeat.Enabled = new(true)
+	genkit.DefineTool(g, "read", "Read", func(*ai.ToolContext, string) (string, error) {
+		t.Error("heartbeat executed a chat tool")
+		return "", nil
+	})
+	const alert = "Submit the overdue report."
+	var reviewResponse *ai.Message
+	var reviews int
+	genkit.DefineModel(g, model, &ai.ModelOptions{
+		Supports: &ai.ModelSupports{Multiturn: true, SystemRole: true, Tools: true},
+	}, func(_ context.Context, req *ai.ModelRequest, _ ai.ModelStreamCallback) (*ai.ModelResponse, error) {
+		if reviewResponse == nil {
+			for _, msg := range req.Messages {
+				if strings.Contains(msg.Text(), review) {
+					t.Error("review prompt leaked into chat")
+				}
+			}
+			if len(req.Tools) != 1 || req.Tools[0].Name != "read" {
+				t.Errorf("chat tools = %v", req.Tools)
+			}
+			return &ai.ModelResponse{Message: ai.NewModelTextMessage("Ready."), FinishReason: ai.FinishReasonStop}, nil
+		}
+		reviews++
+		if !strings.HasPrefix(req.Messages[0].Text(), review) || len(req.Tools) != 0 {
+			t.Errorf("review prompt = %q, tools = %v", req.Messages[0].Text(), req.Tools)
+		}
+		return &ai.ModelResponse{Message: reviewResponse}, nil
+	})
+	cfg, err := def.ChatConfig(g, flows.AgentLoopConfig{Model: model, Tools: []string{"read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat := flows.NewHandleMessageFlow(g, store, flows.WithCustomAgentConfig(cfg))
+	send := func() {
+		t.Helper()
+		reviewResponse = nil
+		_, err := chat.Run(ctx, &flows.HandleMessageInput{
+			SessionID: sessionID, TenantID: tenantID, Origin: memory.UIMessage, Content: *ai.NewUserTextMessage("Hello"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	h, err := tuiHeartbeat(ctx, g, store, def, reply)
+	if err != nil || h == nil {
+		t.Fatalf("heartbeat setup: %v", err)
+	}
+	send()
+	reviewResponse = ai.NewModelTextMessage("HEARTBEAT_OK")
+	h.Run(ctx, time.Now())
+	if reviews != 1 || len(inbox.replies) != 0 {
+		t.Fatalf("ack: %d reviews, %d replies", reviews, len(inbox.replies))
+	}
+	reviewResponse = ai.NewModelTextMessage(alert)
+	h.Run(ctx, time.Now())
+	if len(inbox.replies) != 1 {
+		t.Fatalf("got %d replies, want one alert", len(inbox.replies))
+	}
+	if got := inbox.replies[0]; got.Content.Text() != alert || got.Destination.ChatID != sessionID || got.Target != flows.HeartbeatTargetLast {
+		t.Fatalf("unexpected alert: %+v", got)
+	}
+	send()
+	part := ai.NewToolRequestPart(&ai.ToolRequest{Name: "read", Input: "file", Ref: "1"})
+	reviewResponse = &ai.Message{Role: ai.RoleModel, Content: []*ai.Part{part}}
+	h.Run(ctx, time.Now())
+	if reviews != 3 {
+		t.Fatalf("got %d reviews, want 3", reviews)
+	}
+}
 
 func TestSelectedRole(t *testing.T) {
 	ctx := t.Context()

@@ -35,6 +35,8 @@
 // Add "tools: [find]" to reviewer/agent.yaml to restrict chat to file discovery.
 // For packaged procedures, use "tools: [resolve-skill]" and ask chat to load
 // a skill from reviewer/skills/<name>/SKILL.md with READ_ONLY unset.
+// Add "heartbeat: {interval: 1m}" and write "Report overdue tasks or reply
+// HEARTBEAT_OK." in reviewer/heartbeat.md to review the session every minute.
 package main
 
 import (
@@ -47,6 +49,7 @@ import (
 	"time"
 
 	"github.com/firebase/genkit/go/ai"
+	"github.com/firebase/genkit/go/core"
 	"github.com/firebase/genkit/go/genkit"
 	"github.com/firebase/genkit/go/plugins/googlegenai"
 
@@ -203,38 +206,15 @@ func main() {
 	)
 
 	// 7. Wire up the Heartbeat flow; it delivers alerts to the TUI channel.
-	heartbeat := flows.NewHeartbeat(g, store, flows.HeartbeatConfig{
-		Interval:  30 * time.Minute,
-		SessionID: sessionID,
-		TenantID:  tenantID,
-		AgentConfig: &flows.AgentLoopConfig{
-			Model:    model,
-			MaxTurns: 5,
-			SystemPrompt: flows.BuildSystemPrompt(flows.SystemPromptOptions{
-				CustomPrompt: "Review the conversation and report any outstanding tasks or issues. " +
-					"If everything is fine, respond with HEARTBEAT_OK.",
-			}),
-		},
-		Target:   flows.HeartbeatTargetLast,
-		To:       memory.UIMessage,
-		Delivery: flows.DefaultHeartbeatDelivery(),
-	}, flows.WithHeartbeatOnResult(func(output *flows.HeartbeatOutput) {
-		if !output.ShouldDeliver || output.Response == nil {
-			return
-		}
-		_, _ = replyFlow.Run(ctx, &flows.SendReplyInput{
-			SessionID: output.SessionID,
-			Sender:    flows.Sender{TenantID: tenantID, DisplayName: "Agent (heartbeat)"},
-			Content:   output.Response,
-			Channel:   memory.UIMessage,
-			Target:    flows.HeartbeatTargetLast,
-			Destination: flows.Destination{
-				ChatID: sessionID,
-			},
-		})
-	}))
-	heartbeat.Start(ctx)
-	defer heartbeat.Stop()
+	heartbeat, err := tuiHeartbeat(ctx, g, store, def, replyFlow)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "AGENT_DIR: %v\n", err)
+		os.Exit(1)
+	}
+	if heartbeat != nil {
+		heartbeat.Start(ctx)
+		defer heartbeat.Stop()
+	}
 
 	// 8. Run the TUI read-eval-print loop.
 	fmt.Println("=== genkit-cowork TUI Chat ===")
@@ -306,6 +286,44 @@ func main() {
 			},
 		})
 	}
+}
+
+func tuiHeartbeat(ctx context.Context, g *genkit.Genkit, store *memory.Session, def workspace.Definition,
+	replyFlow *core.Flow[*flows.SendReplyInput, *flows.SendReplyOutput, struct{}],
+) (*flows.Heartbeat, error) {
+	cfg, err := def.HeartbeatConfig(flows.HeartbeatConfig{
+		Interval:  30 * time.Minute,
+		SessionID: sessionID,
+		TenantID:  tenantID,
+		AgentConfig: &flows.AgentLoopConfig{
+			Model:    model,
+			MaxTurns: 5,
+			Tools:    []string{},
+			SystemPrompt: flows.BuildSystemPrompt(flows.SystemPromptOptions{
+				CustomPrompt: "Review the conversation and report any outstanding tasks or issues. " +
+					"If everything is fine, respond with HEARTBEAT_OK.",
+			}),
+		},
+		Target:   flows.HeartbeatTargetLast,
+		To:       memory.UIMessage,
+		Delivery: flows.DefaultHeartbeatDelivery(),
+	})
+	if err != nil || cfg.Interval <= 0 {
+		return nil, err
+	}
+	return flows.NewHeartbeat(g, store, cfg, flows.WithHeartbeatOnResult(func(output *flows.HeartbeatOutput) {
+		if !output.ShouldDeliver || output.Response == nil {
+			return
+		}
+		_, _ = replyFlow.Run(ctx, &flows.SendReplyInput{
+			SessionID:   output.SessionID,
+			Sender:      flows.Sender{TenantID: tenantID, DisplayName: "Agent (heartbeat)"},
+			Content:     output.Response,
+			Channel:     cfg.To,
+			Target:      cfg.Target,
+			Destination: flows.Destination{ChatID: cfg.SessionID},
+		})
+	})), nil
 }
 
 func readOnlyMode() bool {

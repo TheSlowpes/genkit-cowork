@@ -378,7 +378,7 @@ AGENT_DIR=./reviewer READ_ONLY=1 task dev
 
 The TUI reads the file once at startup. If `AGENT_DIR` is unset or empty, it uses
 its built-in prompt and ignores local definitions. Selecting a role leaves the
-working directory, tool permissions, session history location and heartbeat unchanged.
+working directory and session history location unchanged. The host controls tool permissions.
 
 ### Restrict chat with agent.yaml
 
@@ -408,6 +408,39 @@ and call `workspace.Load(dir)`. After registering models and tools, call
 `def.ChatConfig(g, defaults, additionalModels...)` with a `flows.AgentLoopConfig`
 whose `Tools` list contains only approved names. Pass the result to
 `flows.WithCustomAgentConfig`. The host controls per-message overrides.
+
+### Schedule a conversation review
+
+The TUI checks for outstanding tasks every 30 minutes. To change the schedule,
+add this section to `reviewer/agent.yaml`:
+
+```yaml
+heartbeat:
+  enabled: true
+  interval: 5m
+```
+
+Save the review prompt in `reviewer/heartbeat.md`:
+
+```markdown
+Review the conversation for overdue tasks. Name the next action for each one.
+If nothing is overdue, reply with HEARTBEAT_OK.
+```
+
+Restart with `AGENT_DIR=./reviewer task dev` and mention an overdue task.
+The next review sends alerts to the same terminal. `HEARTBEAT_OK` stays silent.
+Only reviews receive `heartbeat.md`. The TUI uses Flash, five turns and no tools
+for reviews, regardless of chat settings.
+
+Each file and setting is optional. Set `enabled: false` to skip scheduling.
+Use a positive Go duration such as `30s` or `1h15m`. Invalid intervals and
+unreadable or blank prompts stop startup even when reviews are disabled.
+
+Other hosts call `cfg, err := def.HeartbeatConfig(defaults)` with a separate
+`flows.HeartbeatConfig`. Check the error and start `flows.NewHeartbeat` only
+when `cfg.Interval > 0`. A nonpositive host interval disables scheduling and
+rejects explicit `enabled: true`. Only tools in `defaults.AgentConfig.Tools`
+are available to reviews.
 
 ### Add team guidance
 

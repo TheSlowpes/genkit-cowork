@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/genkit"
@@ -46,18 +47,28 @@ func settingsDir(t *testing.T, settings string) string {
 
 func TestLoadRejectsInvalidSettings(t *testing.T) {
 	for body, want := range map[string]string{
-		"cwd: /":                       "cwd",
-		"tools: [":                     "yaml:",
-		"tools: null":                  "tools",
-		"tools: read":                  "tools",
-		"tools: [read, read]":          "tools",
-		"tools: []\ntools: [write]":    "tools",
-		"tools: []\n---\nmodel: other": "single",
-		"model: true":                  "model",
-		"model: ' '":                   "model",
-		"maxTurns: 0":                  "maxTurns",
-		"maxTurns: -1":                 "maxTurns",
-		"maxTurns: 1.5":                "maxTurns",
+		"cwd: /":                        "cwd",
+		"tools: [":                      "yaml:",
+		"tools: null":                   "tools",
+		"tools: read":                   "tools",
+		"tools: [read, read]":           "tools",
+		"tools: []\ntools: [write]":     "tools",
+		"tools: []\n---\nmodel: other":  "single",
+		"model: true":                   "model",
+		"model: ' '":                    "model",
+		"maxTurns: 0":                   "maxTurns",
+		"maxTurns: -1":                  "maxTurns",
+		"maxTurns: 1.5":                 "maxTurns",
+		"heartbeat: false":              "heartbeat",
+		"heartbeat: {enabled: 'false'}": "heartbeat.enabled",
+		"heartbeat: {enabled: null}":    "heartbeat.enabled",
+		"heartbeat: {enabled: true, enabled: false}":   "heartbeat.enabled",
+		"heartbeat: {tools: [read]}":                   "heartbeat.tools",
+		"heartbeat: {interval: 0s}":                    "heartbeat.interval",
+		"heartbeat: {interval: -1m}":                   "heartbeat.interval",
+		"heartbeat: {interval: 30}":                    "heartbeat.interval",
+		"heartbeat: {enabled: false, interval: often}": "heartbeat.interval",
+		"heartbeat: {interval: 1m, interval: 2m}":      "heartbeat.interval",
 	} {
 		t.Run(body, func(t *testing.T) {
 			_, err := workspace.Load(settingsDir(t, body))
@@ -65,6 +76,64 @@ func TestLoadRejectsInvalidSettings(t *testing.T) {
 				t.Fatalf("want agent.yaml error naming %q, got %v", want, err)
 			}
 		})
+	}
+}
+
+func TestHeartbeatConfig(t *testing.T) {
+	host := flows.HeartbeatConfig{
+		Interval:    time.Hour,
+		AgentConfig: &flows.AgentLoopConfig{Model: "test/review", MaxTurns: 5},
+	}
+	for body, want := range map[string]time.Duration{
+		"tools: [read]":                             time.Hour,
+		"heartbeat: {enabled: true}":                time.Hour,
+		"heartbeat: {interval: 1m30s}":              90 * time.Second,
+		"heartbeat: {enabled: false, interval: 1m}": 0,
+	} {
+		t.Run(body, func(t *testing.T) {
+			def, err := workspace.Load(settingsDir(t, body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := def.HeartbeatConfig(host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			agent := cfg.AgentConfig
+			if cfg.Interval != want || agent.Model != "test/review" || agent.MaxTurns != 5 ||
+				agent.Tools == nil || len(agent.Tools) != 0 || host.AgentConfig.Tools != nil {
+				t.Fatalf("unexpected heartbeat: interval %v, agent %+v", cfg.Interval, agent)
+			}
+		})
+	}
+}
+
+func TestHeartbeatHostDisabled(t *testing.T) {
+	dir := settingsDir(t, "heartbeat: {interval: 1m}")
+	path := filepath.Join(dir, "heartbeat.md")
+	if err := os.WriteFile(path, []byte("Review tasks."), 0600); err != nil {
+		t.Fatal(err)
+	}
+	def, err := workspace.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := def.HeartbeatConfig(flows.HeartbeatConfig{}); err != nil || cfg.Interval != 0 {
+		t.Fatalf("want disabled, got %v, %v", cfg.Interval, err)
+	}
+	def.Settings.Heartbeat.Enabled = new(true)
+	if _, err := def.HeartbeatConfig(flows.HeartbeatConfig{}); err == nil {
+		t.Fatal("accepted forbidden heartbeat")
+	}
+}
+
+func TestUnreadableHeartbeat(t *testing.T) {
+	dir := settingsDir(t, "heartbeat: {enabled: false}")
+	if err := os.Mkdir(filepath.Join(dir, "heartbeat.md"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := workspace.Load(dir); err == nil || !strings.Contains(err.Error(), "heartbeat.md") {
+		t.Fatalf("want heartbeat.md error, got %v", err)
 	}
 }
 

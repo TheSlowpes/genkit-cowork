@@ -23,6 +23,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/firebase/genkit/go/genkit"
 	"gopkg.in/yaml.v3"
@@ -33,9 +34,17 @@ import (
 // Settings holds agent.yaml overrides. Zero values inherit host defaults.
 // An empty, non-nil Tools slice disables all tools.
 type Settings struct {
-	Model    string
-	MaxTurns int
-	Tools    []string
+	Model     string
+	MaxTurns  int
+	Tools     []string
+	Heartbeat HeartbeatSettings
+}
+
+// HeartbeatSettings holds optional schedule overrides. A nil Enabled or zero
+// Interval inherits the host setting.
+type HeartbeatSettings struct {
+	Enabled  *bool
+	Interval time.Duration
 }
 
 func loadSettings(path string) (Settings, error) {
@@ -79,6 +88,10 @@ func decodeSettings(root *yaml.Node) (Settings, error) {
 		}
 		seen[key] = true
 		switch key {
+		case "heartbeat":
+			if err := decodeHeartbeat(value, &s.Heartbeat); err != nil {
+				return s, err
+			}
 		case "model":
 			if !validName(value) {
 				return s, errors.New("model must be a nonblank string")
@@ -104,6 +117,62 @@ func decodeSettings(root *yaml.Node) (Settings, error) {
 		}
 	}
 	return s, nil
+}
+
+func decodeHeartbeat(node *yaml.Node, h *HeartbeatSettings) error {
+	if node.Kind != yaml.MappingNode {
+		return errors.New("heartbeat must be a mapping")
+	}
+	for i := 0; i < len(node.Content); i += 2 {
+		key, value := node.Content[i].Value, node.Content[i+1]
+		switch key {
+		case "enabled":
+			if h.Enabled != nil {
+				return errors.New("duplicate setting heartbeat.enabled")
+			}
+			if value.ShortTag() != "!!bool" || value.Decode(&h.Enabled) != nil {
+				return errors.New("heartbeat.enabled must be a boolean")
+			}
+		case "interval":
+			if h.Interval != 0 {
+				return errors.New("duplicate setting heartbeat.interval")
+			}
+			interval, err := time.ParseDuration(value.Value)
+			if value.ShortTag() != "!!str" || err != nil || interval <= 0 {
+				return errors.New("heartbeat.interval must be a positive duration such as 30m")
+			}
+			h.Interval = interval
+		default:
+			return fmt.Errorf("unknown setting heartbeat.%s", key)
+		}
+	}
+	return nil
+}
+
+// HeartbeatConfig applies the review prompt and schedule to independent host
+// defaults. A nonpositive host interval forbids scheduling. Only tools listed
+// in the host's heartbeat AgentConfig may run, even when chat has more tools.
+func (d Definition) HeartbeatConfig(defaults flows.HeartbeatConfig) (flows.HeartbeatConfig, error) {
+	cfg := defaults
+	h := d.Settings.Heartbeat
+	if defaults.Interval <= 0 && h.Enabled != nil && *h.Enabled {
+		return flows.HeartbeatConfig{}, errors.New("agent.yaml: heartbeat.enabled is forbidden by the host")
+	}
+	if h.Enabled != nil && !*h.Enabled {
+		cfg.Interval = 0
+	} else if defaults.Interval > 0 && h.Interval > 0 {
+		cfg.Interval = h.Interval
+	}
+	var agent flows.AgentLoopConfig
+	if defaults.AgentConfig != nil {
+		agent = *defaults.AgentConfig
+	}
+	agent.Tools = append([]string{}, agent.Tools...)
+	if d.HeartbeatPrompt != "" {
+		agent.SystemPrompt = flows.BuildSystemPrompt(flows.SystemPromptOptions{CustomPrompt: d.HeartbeatPrompt})
+	}
+	cfg.AgentConfig = &agent
+	return cfg, nil
 }
 
 func validName(n *yaml.Node) bool {
