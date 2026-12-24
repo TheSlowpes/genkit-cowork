@@ -68,6 +68,17 @@ func (r *agentLoopRecorder) wrapGenerate(ctx context.Context, params *ai.Generat
 	turnNumber := 0
 	var messages []*ai.Message
 	if params != nil {
+		// Genkit dispatches restarts concurrently before the first model call.
+		if params.Iteration == 0 && params.Options != nil && params.Options.Resume != nil {
+			for _, part := range params.Options.Resume.Restart {
+				if part == nil || part.ToolRequest == nil {
+					return nil, fmt.Errorf("restart batch: expected a tool request")
+				}
+				if err := r.checkTool(part.ToolRequest.Name); err != nil {
+					return nil, fmt.Errorf("restart batch: %w", err)
+				}
+			}
+		}
 		turnNumber = params.Iteration + 1
 		if params.Request != nil {
 			messages = params.Request.Messages

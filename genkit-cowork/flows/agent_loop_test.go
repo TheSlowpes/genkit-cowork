@@ -188,6 +188,37 @@ func TestAgentLoopRejectsMixedToolRequestsBeforeExecution(t *testing.T) {
 	}
 }
 
+func TestAgentLoopRejectsMixedToolRestartsBeforeExecution(t *testing.T) {
+	ctx := t.Context()
+	g := newGenkitInstance(ctx)
+	var calls atomic.Int32
+	for _, name := range []string{"write", "delete"} {
+		genkit.DefineTool(g, name, name, func(*ai.ToolContext, string) (string, error) {
+			calls.Add(1)
+			return "ok", nil
+		})
+	}
+	mockDefineModel(g, "resume", func(context.Context, *ai.ModelRequest, ai.ModelStreamCallback) (*ai.ModelResponse, error) {
+		return textResponse("done"), nil
+	})
+	pending := toolCallResponse(
+		ai.ToolRequest{Name: "write", Input: "file", Ref: "1"},
+		ai.ToolRequest{Name: "delete", Input: "file", Ref: "2"},
+	).Message
+	_, err := NewAgentLoop(g).Run(ctx, &AgentLoopInput{
+		SessionID:    "resume",
+		Messages:     []*ai.Message{ai.NewUserTextMessage("Update file"), pending},
+		Config:       AgentLoopConfig{Model: "test/resume", Tools: []string{"write"}},
+		ToolRestarts: pending.Content,
+	})
+	if err == nil || !strings.Contains(err.Error(), `restart batch: tool "delete" is not permitted`) {
+		t.Errorf("want restart policy error for delete, got %v", err)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Errorf("executed %d tools, want 0", got)
+	}
+}
+
 func TestAgentLoop_SingleTurnNoTools(t *testing.T) {
 	ctx := context.Background()
 	g := newGenkitInstance(ctx)
