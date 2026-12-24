@@ -228,7 +228,8 @@ func findWorkspaceFiles(ctx context.Context, workspace *Workspace, pattern, sear
 	}
 	defer dir.Close()
 
-	// Allow .gitignore links to files elsewhere in the same mount.
+	// Walk from the open search directory. Read .gitignore from the mount
+	// root so links to files elsewhere in the mount still work.
 	ignore, err := parseGitignore(readWorkspaceFile(ctx, mount.root, path.Join(rel, ".gitignore")))
 	if err != nil {
 		return nil, "", err
@@ -247,38 +248,8 @@ type workspaceFindFS struct {
 }
 
 func (w workspaceFindFS) ReadDir(name string) ([]fs.DirEntry, error) {
-	// Open as a directory so a replaced entry cannot make the walk open
-	// a special file. Use the directory handle for entry metadata as well.
-	dir, err := w.root.OpenRoot(name)
-	if err != nil {
-		return nil, err
-	}
-	defer dir.Close()
-	file, err := dir.Open(".")
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	names, err := file.Readdirnames(-1)
-	if err != nil {
-		return nil, err
-	}
-	sort.Strings(names)
-	entries := make([]fs.DirEntry, 0, len(names))
-	for _, name := range names {
-		if err := w.ctx.Err(); err != nil {
-			return nil, err
-		}
-		info, err := dir.Lstat(name)
-		if os.IsNotExist(err) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		entries = append(entries, fs.FileInfoToDirEntry(info))
-	}
-	return entries, nil
+	// fs.WalkDir expects lexically sorted entries from fs.ReadDirFS.
+	return readWorkspaceDir(w.ctx, w.root, name, true)
 }
 
 func globFiles(ctx context.Context, pattern, root string, limit int, ignore []string) ([]string, error) {

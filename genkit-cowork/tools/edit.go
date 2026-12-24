@@ -69,7 +69,7 @@ func (o *defaultEditOperator) Access(ctx context.Context, absolutePath string) e
 // the file to edit and the text to find and replace.
 type EditToolInput struct {
 	Path    string `json:"path" jsonschema_description:"Path to the file to edit (relative or absolute)"`
-	OldText string `json:"old_text" jsonschema_description:"Exact text to find and replace (must match exactly)"`
+	OldText string `json:"old_text" jsonschema_description:"Unique text to replace. Prefer an exact match, including indentation."`
 	NewText string `json:"new_text" jsonschema_description:"Text to replace the old text with"`
 }
 
@@ -97,7 +97,7 @@ func NewEditTool(g *genkit.Genkit, cwd string, opts ...EditToolOption) ai.Tool {
 	}
 
 	return defineEditTool(g, "", func(ctx *ai.ToolContext, input EditToolInput) (EditToolOutput, error) {
-		return performEdit(ctx, input, cwd, &options)
+		return editFile(ctx, input, resolveToCwd(input.Path, cwd), options.operator)
 	})
 }
 
@@ -114,14 +114,10 @@ func NewWorkspaceEditTool(g *genkit.Genkit, workspace *Workspace) ai.Tool {
 }
 
 func defineEditTool(g *genkit.Genkit, pathDescription string, handler func(*ai.ToolContext, EditToolInput) (EditToolOutput, error)) ai.Tool {
-	description := "Edit a file by replacing exact text. The oldText must match exactly (including whitespace). Use this for precise, surgical edits."
+	description := "Make a precise edit by replacing a unique occurrence of old_text. " +
+		"Copy the original text including indentation. If there is no exact match, the tool retries with " +
+		"trailing whitespace and common typographic quotes, dashes, and spaces normalized."
 	return genkit.DefineTool(g, "edit", description+pathDescription, handler)
-}
-
-// performEdit contains the core logic for the edit tool, separated from the
-// Genkit registration for testability.
-func performEdit(ctx context.Context, input EditToolInput, cwd string, options *editToolOptions) (EditToolOutput, error) {
-	return editFile(ctx, input, resolveToCwd(input.Path, cwd), options.operator)
 }
 
 func editFile(ctx context.Context, input EditToolInput, name string, ops EditOperator) (EditToolOutput, error) {

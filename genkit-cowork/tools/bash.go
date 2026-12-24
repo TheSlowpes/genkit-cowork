@@ -45,7 +45,6 @@ type bashToolOptions struct {
 	operator      BashOperator
 	commandPrefix string
 	beforeSpawn   BashSpawnHook
-	builtInHost   bool
 }
 
 // BashToolOption configures a BashTool via functional options.
@@ -70,12 +69,12 @@ type BashSpawnContext struct {
 type BashSpawnHook func(BashSpawnContext) BashSpawnContext
 
 // WithCustomBashOperator injects a custom BashOperator implementation.
-// Custom operators receive no implicit host environment or host transcript
-// files, including when they wrap another operator.
+// Pass NewHostBashOperator() directly to get the legacy spawn-hook environment
+// and automatic host transcripts. Wrapping it still runs the host shell, but
+// NewBashTool treats the wrapper as a custom operator.
 func WithCustomBashOperator(operator BashOperator) BashToolOption {
 	return func(opts *bashToolOptions) {
 		opts.operator = operator
-		opts.builtInHost = false
 	}
 }
 
@@ -136,9 +135,16 @@ type bashInterruption struct {
 func (e *bashInterruption) Error() string { return e.cause.Error() }
 func (e *bashInterruption) Unwrap() error { return e.cause }
 
-type defaultBashOperator struct{}
+// NewHostBashOperator returns the legacy operator that executes host Bash or,
+// on Windows, CMD. Register it with WithCustomBashOperator to run host scripts
+// and binaries with the application's permissions and environment.
+func NewHostBashOperator() BashOperator {
+	return &hostBashOperator{}
+}
 
-func (o *defaultBashOperator) Exec(ctx context.Context, cmd, cwd string, timeout *int, opts ...ExecOption) (string, int, error) {
+type hostBashOperator struct{}
+
+func (o *hostBashOperator) Exec(ctx context.Context, cmd, cwd string, timeout *int, opts ...ExecOption) (string, int, error) {
 	options := execOptions{}
 	for _, opt := range opts {
 		opt(&options)
@@ -193,33 +199,45 @@ func shellCommand() (string, string) {
 	return "bash", "-c"
 }
 
-// NewBashTool creates a Genkit tool that executes shell commands.
-// The cwd parameter sets the working directory for command execution.
+// NewBashTool registers bash with confined execution rooted at cwd.
+// An empty cwd grants the application's current directory. The tool opens
+// the grant at registration and reports setup errors on invocation.
+// Use WithCustomBashOperator(NewHostBashOperator()) to run the host shell.
 func NewBashTool(g *genkit.Genkit, cwd string, opts ...BashToolOption) ai.Tool {
-	options := bashToolOptions{
-		operator:    &defaultBashOperator{},
-		builtInHost: true,
-	}
+	var options bashToolOptions
 	for _, opt := range opts {
 		opt(&options)
 	}
+
+	defaultConfined := options.operator == nil
+	var setupErr error
+	if defaultConfined {
+		root := cwd
+		if root == "" {
+			root = "."
+		}
+		options.operator, setupErr = NewConfinedBashOperator(root)
+	}
+	_, builtInHost := options.operator.(*hostBashOperator)
 
 	description := fmt.Sprintf(
 		"Execute a bash command in the current working directory. Returns stdout and stderr. "+
 			"Output is truncated to last %d lines or %s (whichever is hit first). ",
 		DefaultMaxLines, FormatSize(DefaultMaxBytes),
 	)
-	if options.builtInHost {
+	if builtInHost {
 		description += "If truncated, full output is saved to a temp file. "
 	} else if operator, ok := options.operator.(interface{ bashToolDescription() string }); ok {
 		description += operator.bashToolDescription()
 	}
 	description += "Optionally provide a timeout in seconds."
 
-	var retainTranscript func(string) (string, error)
-	if options.builtInHost {
+	var retainTranscript func(context.Context, string) (string, error)
+	if builtInHost {
 		retainTranscript = saveTempOutput
-	} else if operator, ok := options.operator.(interface{ retainBashTranscript(string) (string, error) }); ok {
+	} else if operator, ok := options.operator.(interface {
+		retainBashTranscript(context.Context, string) (string, error)
+	}); ok {
 		retainTranscript = operator.retainBashTranscript
 	}
 
@@ -228,7 +246,10 @@ func NewBashTool(g *genkit.Genkit, cwd string, opts ...BashToolOption) ai.Tool {
 		"bash",
 		description,
 		func(ctx *ai.ToolContext, input BashToolInput) (BashToolOutput, error) {
-			if options.builtInHost {
+			if setupErr != nil {
+				return BashToolOutput{}, fmt.Errorf("initialize confined bash tool: %w", setupErr)
+			}
+			if builtInHost {
 				if _, err := os.Stat(cwd); os.IsNotExist(err) {
 					return BashToolOutput{}, fmt.Errorf("working directory does not exist: %s", cwd)
 				}
@@ -244,7 +265,7 @@ func NewBashTool(g *genkit.Genkit, cwd string, opts ...BashToolOption) ai.Tool {
 
 			if options.beforeSpawn != nil {
 				spawnContext := BashSpawnContext{Cmd: cmd, Cwd: execCwd}
-				if options.builtInHost {
+				if builtInHost {
 					spawnContext.Env = utils.GetShellEnv()
 				}
 				spawnContext = options.beforeSpawn(spawnContext)
@@ -255,32 +276,36 @@ func NewBashTool(g *genkit.Genkit, cwd string, opts ...BashToolOption) ai.Tool {
 				}
 			}
 
+			if defaultConfined && execCwd == cwd {
+				// Use the opened grant even if the process working directory changed.
+				execCwd = ""
+			}
 			output, exitCode, execErr := options.operator.Exec(ctx, cmd, execCwd, input.Timeout, execOpts...)
 
 			var stop *bashInterruption
 			if errors.As(execErr, &stop) {
-				result := processBashOutput(output, exitCode, nil)
+				result := processBashOutput(ctx, output, exitCode, nil)
 				result.OutputIncomplete = true
 				result.StopReason = stop.reason
 				result.Content += fmt.Sprintf("\n\n[Output incomplete: %s.]", stop.cause)
 				return result, nil
 			}
 			if execErr != nil {
-				var retain func(string) (string, error)
-				if options.builtInHost {
+				var retain func(context.Context, string) (string, error)
+				if builtInHost {
 					retain = retainTranscript
 				}
-				result := processBashOutput(output, exitCode, retain)
+				result := processBashOutput(ctx, output, exitCode, retain)
 				return result, fmt.Errorf("command failed: %w", execErr)
 			}
-			return processBashOutput(output, exitCode, retainTranscript), nil
+			return processBashOutput(ctx, output, exitCode, retainTranscript), nil
 		},
 	)
 }
 
 // processBashOutput applies tail truncation to command output. When
 // retention is enabled, it adds the retained transcript's path to the notice.
-func processBashOutput(output string, exitCode int, retainTranscript func(string) (string, error)) BashToolOutput {
+func processBashOutput(ctx context.Context, output string, exitCode int, retainTranscript func(context.Context, string) (string, error)) BashToolOutput {
 	if output == "" {
 		content := "(no output)"
 		if exitCode != 0 {
@@ -295,7 +320,7 @@ func processBashOutput(output string, exitCode int, retainTranscript func(string
 
 	if truncation.Truncated {
 		if retainTranscript != nil {
-			transcriptPath, err := retainTranscript(output)
+			transcriptPath, err := retainTranscript(ctx, output)
 			if err == nil {
 				fullOutputPath = transcriptPath
 			}
@@ -344,7 +369,10 @@ func processBashOutput(output string, exitCode int, retainTranscript func(string
 
 // saveTempOutput writes content to a temporary file and returns its path.
 // Uses os.CreateTemp which works across platforms (Linux, macOS, Windows).
-func saveTempOutput(content string) (string, error) {
+func saveTempOutput(ctx context.Context, content string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	id := make([]byte, 8)
 	if _, err := rand.Read(id); err != nil {
 		return "", err
@@ -355,10 +383,8 @@ func saveTempOutput(content string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to create temp file: %w", err)
 	}
-	defer f.Close()
-
-	if _, err := f.WriteString(content); err != nil {
-		os.Remove(f.Name())
+	if err := writeBashTranscript(ctx, f, content); err != nil {
+		_ = os.Remove(f.Name())
 		return "", fmt.Errorf("failed to write temp file: %w", err)
 	}
 
@@ -368,6 +394,23 @@ func saveTempOutput(content string) (string, error) {
 		return f.Name(), nil
 	}
 	return absPath, nil
+}
+
+// writeBashTranscript takes ownership of file so callers can remove a partial
+// transcript after it is closed, including on Windows.
+func writeBashTranscript(ctx context.Context, file *os.File, content string) (err error) {
+	defer func() { err = errors.Join(err, file.Close(), ctx.Err()) }()
+	for len(content) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		chunk := min(len(content), 32<<10)
+		if _, err := file.WriteString(content[:chunk]); err != nil {
+			return err
+		}
+		content = content[chunk:]
+	}
+	return nil
 }
 
 // lastLineOf returns the last line of a string without allocating a full

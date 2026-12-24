@@ -114,6 +114,8 @@ func NewWorkspaceReadTool(g *genkit.Genkit, workspace *Workspace) ai.Tool {
 		if err != nil {
 			return nil, fmt.Errorf("cannot read file: %w", err)
 		}
+		// Sniff the same bytes we render. The standalone ReadOperator
+		// detects MIME type by path before reading the file separately.
 		if mimeType := media.DetectImageMimeTypeFromBytes(buffer); mimeType != "" {
 			return renderReadImage(ctx, buffer, mimeType, true)
 		}

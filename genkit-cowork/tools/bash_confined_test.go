@@ -32,30 +32,72 @@ import (
 
 	gbfs "github.com/ewhauser/gbash/fs"
 	"github.com/firebase/genkit/go/genkit"
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 )
 
 func TestConfinedBashWorkflows(t *testing.T) {
+	const workspaceEnv = "COWORK_TEST_BASH_WORKSPACE"
+	if workspace := os.Getenv(workspaceEnv); workspace != "" {
+		testConfinedBashWorkflows(t, workspace)
+		return
+	}
 	workspace := filepath.Join(t.TempDir(), "host workspace")
 	if err := os.Mkdir(workspace, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if runtime.GOOS == "windows" {
+		// The stand-alone registration owns its directory handle. Let the
+		// child process release it before TempDir removes the workspace.
+		executable, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		child := exec.CommandContext(t.Context(), executable, "-test.run=^TestConfinedBashWorkflows$")
+		child.Env = append(os.Environ(), workspaceEnv+"="+workspace)
+		if output, err := child.CombinedOutput(); err != nil {
+			t.Fatalf("test default Bash in child process: %v\n%s", err, output)
+		}
+		return
+	}
+	testConfinedBashWorkflows(t, workspace)
+}
+
+func testConfinedBashWorkflows(t *testing.T, workspace string) {
+	t.Helper()
 	if err := os.WriteFile(filepath.Join(workspace, "input.txt"), []byte("first\nsecond\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("COWORK_TEST_HOST_ENV", "host")
 	t.Setenv("GBASH_CONFORMANCE_BASH_VERSION_LINE", "host help override")
 
-	operator := newTestConfinedBashOperator(t, workspace)
-	tool := NewBashTool(genkit.Init(t.Context()), workspace,
-		WithCustomBashOperator(operator),
+	g := genkit.Init(t.Context())
+	NewBashTool(g, workspace,
 		WithCommandPrefix("#!/bin/bash\nset -e\n"),
+		WithBeforeSpawnHook(func(spawn BashSpawnContext) BashSpawnContext {
+			if !strings.HasPrefix(spawn.Cmd, "#!/bin/bash\nset -e\n") || spawn.Cwd != workspace || len(spawn.Env) != 0 {
+				t.Errorf("default Bash hook did not receive the prefixed command, configured cwd, and empty environment")
+			}
+			spawn.Env = []string{"PROJECT=example"}
+			return spawn
+		}),
 	)
+	tool := genkit.LookupTool(g, "bash")
+	if tool == nil {
+		t.Fatal("NewBashTool did not register the bash tool")
+	}
+	def := tool.Definition()
+	assertBashSchema(t, def.InputSchema, []any{"command"}, map[string]string{"command": "string", "timeout": "integer"})
+	assertBashSchema(t, def.OutputSchema, []any{"content", "exitCode"}, map[string]string{
+		"content": "string", "exitCode": "integer", "fullOutputPath": "string",
+		"outputIncomplete": "boolean", "stopReason": "string",
+	})
 	out := runBashTool(t, tool, `
 shopt -s expand_aliases
 alias print='printf "%s\n"'
 print "$(pwd)"
 sed -n '2p' /workspace/input.txt | head -c 3 > output.txt
-mkdir subdir
+mkdir -p subdir/nested
 cd subdir
 export SHELL_CALL_ONLY=first
 example_function() { :; }
@@ -72,10 +114,11 @@ echo unexpected
 
 	out = runBashTool(t, tool, `
 test "$PWD" = /workspace
+test "$(printenv PROJECT)" = example
 test -z "${SHELL_CALL_ONLY+x}"
 test -z "${COWORK_TEST_HOST_ENV+x}"
 if declare -F example_function || alias print 2>/dev/null; then exit 1; fi
-for command in git curl wget; do
+for command in bash env find git curl wget; do
     if command -v "$command"; then exit 1; fi
 done
 cat output.txt
@@ -86,6 +129,68 @@ cat output.txt
 	out = runBashTool(t, tool, "help")
 	if out.ExitCode == 0 || strings.Contains(out.Content, "host help override") {
 		t.Fatalf("help output = %+v, want command unavailable and no host environment", out)
+	}
+	out = runBashTool(t, tool, `printf '%s\n' {1..2200}`)
+	if out.ExitCode != 0 || out.OutputIncomplete || !strings.HasPrefix(out.FullOutputPath, "/workspace/.cowork-bash-") {
+		t.Fatalf("default Bash exit=%d, incomplete=%t, transcript=%q; want a complete guest transcript",
+			out.ExitCode, out.OutputIncomplete, out.FullOutputPath)
+	}
+	transcript, err := os.ReadFile(filepath.Join(workspace, filepath.Base(out.FullOutputPath)))
+	if err != nil || !strings.HasPrefix(string(transcript), "1\n2\n") || !strings.HasSuffix(string(transcript), "2200\n") {
+		t.Fatalf("read default Bash transcript: got %d bytes, err=%v", len(transcript), err)
+	}
+}
+
+func assertBashSchema(t *testing.T, schema map[string]any, required []any, wantFields map[string]string) {
+	t.Helper()
+	if diff := cmp.Diff(required, schema["required"], cmpopts.SortSlices(func(a, b any) bool {
+		return a.(string) < b.(string)
+	})); diff != "" {
+		t.Errorf("Bash schema required fields (-want +got):\n%s", diff)
+	}
+	properties, ok := schema["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("Bash schema properties = %v, want an object", schema["properties"])
+	}
+	gotFields := make(map[string]string, len(properties))
+	for name, property := range properties {
+		field, _ := property.(map[string]any)
+		gotFields[name], _ = field["type"].(string)
+	}
+	if diff := cmp.Diff(wantFields, gotFields); diff != "" {
+		t.Errorf("Bash schema property types (-want +got):\n%s", diff)
+	}
+}
+
+func TestBashWorkspaceCanceledOperations(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "original"), "keep")
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	workspace := bashWorkspace{root: root}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, statErr := workspace.Stat(ctx, "original")
+	_, lstatErr := workspace.Lstat(ctx, "original")
+	_, readLinkErr := workspace.Readlink(ctx, "missing")
+	for name, err := range map[string]error{
+		"Stat": statErr, "Lstat": lstatErr, "Readlink": readLinkErr,
+		"Symlink":          workspace.Symlink(ctx, "original", "symlink"),
+		"Link":             workspace.Link(ctx, "original", "link"),
+		"Remove":           workspace.Remove(ctx, "original", false),
+		"Remove recursive": workspace.Remove(ctx, "original", true),
+		"Rename":           workspace.Rename(ctx, "original", "renamed"),
+	} {
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("%s with canceled context = %v, want context.Canceled", name, err)
+		}
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 || entries[0].Name() != "original" {
+		t.Fatalf("workspace after canceled operations = %v, %v; want only original", entries, err)
 	}
 }
 

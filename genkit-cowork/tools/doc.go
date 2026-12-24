@@ -19,9 +19,9 @@
 // FilesystemTools registers all five against a shared Workspace and its
 // directory mounts. ReadOnlyTools registers only find and read.
 //
-// Bash uses the host shell by default and accepts an opt-in confined operator
-// bound to caller-granted directories on Linux, macOS, and Windows.
+// Bash is confined to caller-granted directories on Linux, macOS, and Windows.
 // The confined operator enforces execution limits and can retain complete
 // transcripts at the main workspace root.
-// Only the built-in host Bash tool saves full output to host temporary files.
+// Callers can opt in to the legacy host shell and host temporary transcripts
+// with WithCustomBashOperator(NewHostBashOperator()).
 package tools

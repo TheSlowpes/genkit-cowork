@@ -44,6 +44,7 @@ const (
 	confinedBashTimeout     = 30 * time.Second
 	confinedBashStepLimit   = 5_000
 	confinedBashOutputLimit = 1 << 20
+	confinedBashCommands    = "cat cp grep head ls mkdir mv printenv pwd rm sed sort tail touch tr uniq wc"
 )
 
 var (
@@ -104,7 +105,7 @@ func (w *Workspace) NewConfinedBashOperator() (BashOperator, error) {
 	// it, and commands such as help that consult the host environment.
 	defaults := gbash.DefaultRegistry()
 	registry := commands.NewRegistry()
-	for _, name := range strings.Fields("cat cp grep head ls mkdir mv printenv pwd rm sed sort tail touch tr uniq wc") {
+	for _, name := range strings.Fields(confinedBashCommands) {
 		cmd, ok := defaults.Lookup(name)
 		if !ok {
 			return nil, fmt.Errorf("confined bash command %q is unavailable", name)
@@ -134,23 +135,27 @@ func (w *Workspace) NewConfinedBashOperator() (BashOperator, error) {
 
 func (o *confinedBashOperator) bashToolDescription() string {
 	return fmt.Sprintf("%s "+
-		"Bash syntax and subshells are supported; the separate bash command is unavailable. "+
-		"Execution stops after %d seconds, %d interpreter steps, or %s of combined output. "+
+		"Runs confined Bash syntax, builtins, and subshells without host binaries, host environment inheritance, or network access. "+
+		"Available commands: %s. For example, use sed -n '2p' file | head -c 80. "+
+		"Use source ./script.sh instead of nested bash, printenv instead of env, and the find tool if registered instead of shell find. "+
+		"Execution stops after %d seconds, %d interpreter steps, or %s of combined captured stdout and stderr. "+
 		"A positive timeout can shorten the time limit. "+
 		"If a complete transcript was retained, use workspace read with fullOutputPath. ",
-		o.description, int(confinedBashTimeout/time.Second), confinedBashStepLimit, FormatSize(confinedBashOutputLimit))
+		o.description, confinedBashCommands, int(confinedBashTimeout/time.Second), confinedBashStepLimit, FormatSize(confinedBashOutputLimit))
 }
 
 // retainBashTranscript always writes at the main workspace root, regardless
 // of the script's working directory. Exclusive creation prevents overwrites.
-func (o *confinedBashOperator) retainBashTranscript(output string) (string, error) {
+func (o *confinedBashOperator) retainBashTranscript(ctx context.Context, output string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	name := ".cowork-bash-" + rand.Text() + ".log"
 	file, err := o.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return "", err
 	}
-	_, writeErr := file.WriteString(output)
-	if err := errors.Join(writeErr, file.Close()); err != nil {
+	if err := writeBashTranscript(ctx, file, output); err != nil {
 		_ = o.root.Remove(name)
 		return "", err
 	}
@@ -221,20 +226,11 @@ func (o *confinedBashOperator) Exec(ctx context.Context, cmd, cwd string, timeou
 
 	// gbash initializes the requested work directory if it is missing.
 	// Check it first so a hook can only select an existing directory.
-	workspace := bashWorkspace{root: o.root}
-	resolved, err := workspace.Realpath(ctx, guestDir)
-	if err != nil {
-		return "", -1, fmt.Errorf("open bash working directory: %w", err)
-	}
-	if resolved != guestDir {
-		return "", -1, fmt.Errorf("bash working directory uses a filesystem link: %s", workDir)
-	}
-	info, err := workspace.Stat(ctx, guestDir)
-	if err != nil {
-		return "", -1, fmt.Errorf("open bash working directory: %w", err)
-	}
-	if !info.IsDir() {
-		return "", -1, fmt.Errorf("bash working directory is not a directory: %s", workDir)
+	if err := o.checkWorkDir(ctx, guestDir, workDir); err != nil {
+		if stop := confinedBashStop(ctx); stop != nil {
+			return "", stop.exitCode, stop
+		}
+		return "", -1, err
 	}
 	ctx, stopExecution := context.WithCancelCause(ctx)
 	defer stopExecution(nil)
@@ -275,6 +271,25 @@ func (o *confinedBashOperator) Exec(ctx context.Context, cmd, cwd string, timeou
 		return output, -1, err
 	}
 	return output, result.ExitCode, err
+}
+
+func (o *confinedBashOperator) checkWorkDir(ctx context.Context, guestDir, workDir string) error {
+	workspace := bashWorkspace{root: o.root}
+	resolved, err := workspace.Realpath(ctx, guestDir)
+	if err != nil {
+		return fmt.Errorf("open bash working directory: %w", err)
+	}
+	if resolved != guestDir {
+		return fmt.Errorf("bash working directory uses a filesystem link: %s", workDir)
+	}
+	info, err := workspace.Stat(ctx, guestDir)
+	if err != nil {
+		return fmt.Errorf("open bash working directory: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("bash working directory is not a directory: %s", workDir)
+	}
+	return nil
 }
 
 // confinedBashStop preserves the first limit reached or the caller's cancellation.

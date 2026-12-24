@@ -182,6 +182,7 @@ func buildGuidelinesText(hasBash, hasFind, hasRead, hasEdit, hasWrite bool, extr
 
 	if hasBash {
 		add("Use bash for command execution and shell pipelines")
+		add("Check the bash tool description for available commands and workspace paths")
 	}
 	if hasFind {
 		add("Use find for file discovery by glob pattern")

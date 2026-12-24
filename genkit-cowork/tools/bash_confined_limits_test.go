@@ -24,6 +24,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -70,6 +71,44 @@ func TestConfinedBashRetainsCompleteTranscript(t *testing.T) {
 		line, _, _ := strings.Cut(text, "\n")
 		if err != nil || line != sample.want {
 			t.Fatalf("read line %d = %v, %v; want %q", sample.line, got, err, sample.want)
+		}
+	}
+}
+
+func TestConfinedBashSkipsTranscriptWhenCanceled(t *testing.T) {
+	dir := t.TempDir()
+	workspace := openTestWorkspace(t, dir)
+	operator, err := workspace.NewConfinedBashOperator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	full := strings.Repeat("line\n", DefaultMaxLines+1)
+	out := processBashOutput(ctx, full, 0, operator.(*confinedBashOperator).retainBashTranscript)
+	if out.FullOutputPath != "" || out.OutputIncomplete || !strings.Contains(out.Content, "Showing lines") {
+		t.Errorf("Bash result = %+v, want a truncated preview of completed output without a transcript", out)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("workspace entries = %v, %v; want no transcript", entries, err)
+	}
+}
+
+func TestConfinedBashCaptureLimitAppliesToEmittedOutput(t *testing.T) {
+	dir := t.TempDir()
+	bash, err := NewWorkspaceBashTool(genkit.Init(t.Context()), openTestWorkspace(t, dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = confinedBashOutputLimit + 1
+	writeTestFile(t, filepath.Join(dir, "text.txt"), strings.Repeat("x", size))
+	for _, command := range []string{
+		"cat text.txt | wc -c",
+		`text=$(cat text.txt) && printf '%s\n' "${#text}"`,
+	} {
+		out := runBashTool(t, bash, command)
+		if out.ExitCode != 0 || out.OutputIncomplete || strings.TrimSpace(out.Content) != strconv.Itoa(size) {
+			t.Errorf("%s = %+v; want successful output %d", command, out, size)
 		}
 	}
 }
