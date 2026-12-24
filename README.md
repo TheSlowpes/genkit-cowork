@@ -384,6 +384,38 @@ Other hosts can import `github.com/TheSlowpes/genkit-cowork/genkit-cowork/worksp
 call `workspace.Load(dir)` and pass the returned `Definition.Instructions` to
 `flows.BuildSystemPrompt` as `CustomPrompt`.
 
+### Add team guidance
+
+Keep the role in `instructions.md`. Add optional guidance beside it and restart chat:
+
+```sh
+mkdir -p reviewer/context
+printf '%s\n' 'Check that each claim has a policy number.' > reviewer/context/10-claims.md
+printf '%s\n' 'Omit customer names from summaries.' > reviewer/context/20-privacy.md
+AGENT_DIR=./reviewer READ_ONLY=1 task dev
+```
+
+The TUI adds direct `.md` files under `context/` to the system prompt after the
+role, using filenames as headings in ascending order. It skips subdirectories
+and other extensions. The session stores only the conversation.
+
+The TUI and `workspace.Load` default to **65,536 bytes** across all context file
+contents, excluding filenames, headings and `instructions.md`. The exact limit
+is allowed. Unreadable files, symbolic links named `*.md` and excess bytes
+stop startup with the offending path. Hosts can set a different limit and pass
+`def.ContextFiles` to `flows.SystemPromptOptions.ContextFiles`:
+
+```go
+def, err := workspace.Load(dir, workspace.WithContextByteLimit(32<<10))
+if err != nil {
+    return nil, err
+}
+return flows.BuildSystemPrompt(flows.SystemPromptOptions{
+    CustomPrompt: def.Instructions,
+    ContextFiles: def.ContextFiles,
+}), nil
+```
+
 ## Skills
 
 Skills are domain-specific knowledge modules discovered from a directory of `SKILL.md` files. The skills system is implemented as a Genkit plugin.

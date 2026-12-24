@@ -30,7 +30,8 @@
 //	READ_ONLY=1 GEMINI_API_KEY=<your-key> go run ./examples/tui-chat
 //	AGENT_DIR=./reviewer GEMINI_API_KEY=<your-key> go run ./examples/tui-chat
 //
-// Write the role in reviewer/instructions.md and ask the agent to describe its role.
+// Write the role in reviewer/instructions.md. Add a rule in reviewer/context/team.md
+// and ask which rule applies. Context files share a 64 KiB limit.
 package main
 
 import (
@@ -91,13 +92,15 @@ func (h *tuiChannelHandler) Acknowledge(_ context.Context, _ *flows.AcknowledgeI
 
 func chatPrompt(dir string, readOnly bool) (ai.PromptFn, error) {
 	var instructions string
+	var files []flows.ContextFile
 	switch {
 	case dir != "":
-		def, err := workspace.Load(dir)
+		def, err := workspace.Load(dir, workspace.WithContextByteLimit(64<<10))
 		if err != nil {
 			return nil, err
 		}
 		instructions = def.Instructions
+		files = def.ContextFiles
 	case readOnly:
 		instructions = "You are a helpful assistant running in a terminal. " +
 			"You have access to find and read tools only. " +
@@ -107,7 +110,10 @@ func chatPrompt(dir string, readOnly bool) (ai.PromptFn, error) {
 			"You have access to bash, find, read, edit, write, and memory search tools. " +
 			"Be concise."
 	}
-	return flows.BuildSystemPrompt(flows.SystemPromptOptions{CustomPrompt: instructions}), nil
+	return flows.BuildSystemPrompt(flows.SystemPromptOptions{
+		CustomPrompt: instructions,
+		ContextFiles: files,
+	}), nil
 }
 
 func main() {
