@@ -28,6 +28,9 @@
 //
 //	GEMINI_API_KEY=<your-key> go run ./examples/tui-chat
 //	READ_ONLY=1 GEMINI_API_KEY=<your-key> go run ./examples/tui-chat
+//	AGENT_DIR=./reviewer GEMINI_API_KEY=<your-key> go run ./examples/tui-chat
+//
+// Write the role in reviewer/instructions.md and ask the agent to describe its role.
 package main
 
 import (
@@ -39,12 +42,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/flows"
-	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/memory"
-	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/tools"
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/genkit"
 	"github.com/firebase/genkit/go/plugins/googlegenai"
+
+	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/flows"
+	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/memory"
+	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/tools"
+	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/workspace"
 )
 
 const (
@@ -84,10 +89,36 @@ func (h *tuiChannelHandler) Acknowledge(_ context.Context, _ *flows.AcknowledgeI
 	return nil
 }
 
+func chatPrompt(dir string, readOnly bool) (ai.PromptFn, error) {
+	var instructions string
+	switch {
+	case dir != "":
+		def, err := workspace.Load(dir)
+		if err != nil {
+			return nil, err
+		}
+		instructions = def.Instructions
+	case readOnly:
+		instructions = "You are a helpful assistant running in a terminal. " +
+			"You have access to find and read tools only. " +
+			"Do not modify files or run commands. Be concise."
+	default:
+		instructions = "You are a helpful assistant running in a terminal. " +
+			"You have access to bash, find, read, edit, write, and memory search tools. " +
+			"Be concise."
+	}
+	return flows.BuildSystemPrompt(flows.SystemPromptOptions{CustomPrompt: instructions}), nil
+}
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	readOnly := readOnlyMode()
+	prompt, err := chatPrompt(os.Getenv("AGENT_DIR"), readOnly)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "AGENT_DIR: %v\n", err)
+		os.Exit(1)
+	}
 
 	// 1. Initialize Genkit with the Google AI plugin.
 	g := genkit.Init(ctx,
@@ -120,9 +151,6 @@ func main() {
 	tools.NewFindTool(g, cwd)
 	tools.NewReadTool(g, cwd)
 	agentTools := []string{"find", "read"}
-	agentPrompt := "You are a helpful assistant running in a terminal. " +
-		"You have access to find and read tools only. " +
-		"Do not modify files or run commands. Be concise."
 	if !readOnly {
 		tools.NewBashTool(g, cwd)
 		tools.NewEditTool(g, cwd)
@@ -130,20 +158,15 @@ func main() {
 		tools.NewSearchSessionMemoryTool(g, vectorOperator)
 		tools.NewSearchTenantMemoryTool(g, vectorOperator)
 		agentTools = []string{"bash", "find", "read", "edit", "write", "search-session-memory", "search-tenant-memory"}
-		agentPrompt = "You are a helpful assistant running in a terminal. " +
-			"You have access to bash, find, read, edit, write, and memory search tools. " +
-			"Be concise."
 	}
 
-	// 4. Build the agent config shared between the message and heartbeat flows.
+	// 4. Build the chat configuration. Heartbeat has its own prompt and turn limit.
 	// MaxTurns is forwarded to Genkit's automatic tool loop as a safety bound.
 	agentCfg := flows.AgentLoopConfig{
-		Model:    model,
-		Tools:    agentTools,
-		MaxTurns: maxTurns,
-		SystemPrompt: flows.BuildSystemPrompt(flows.SystemPromptOptions{
-			CustomPrompt: agentPrompt,
-		}),
+		Model:        model,
+		Tools:        agentTools,
+		MaxTurns:     maxTurns,
+		SystemPrompt: prompt,
 	}
 
 	// 5. Set up the TUI channel handler and SendReply flow.
