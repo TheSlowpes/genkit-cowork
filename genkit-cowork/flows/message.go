@@ -231,7 +231,10 @@ func mergeAgentConfig(base, override *AgentLoopConfig) AgentLoopConfig {
 	if override.Model != "" {
 		merged.Model = override.Model
 	}
-	if override.Tools != nil {
+	if override.EnforceTools {
+		merged.EnforceTools = true
+	}
+	if override.Tools != nil || override.EnforceTools {
 		merged.Tools = override.Tools
 	}
 	if override.SystemPrompt != nil {

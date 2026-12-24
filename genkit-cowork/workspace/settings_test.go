@@ -24,14 +24,20 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/genkit"
+	"github.com/google/go-cmp/cmp"
 
 	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/flows"
 	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/memory"
 	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/workspace"
 )
+
+type fileInput struct {
+	Path string `json:"path"`
+}
 
 func settingsDir(t *testing.T, settings string) string {
 	t.Helper()
@@ -46,25 +52,93 @@ func settingsDir(t *testing.T, settings string) string {
 
 func TestLoadRejectsInvalidSettings(t *testing.T) {
 	for body, want := range map[string]string{
-		"cwd: /":                       "cwd",
-		"tools: [":                     "yaml:",
-		"tools: null":                  "tools",
-		"tools: read":                  "tools",
-		"tools: [read, read]":          "tools",
-		"tools: []\ntools: [write]":    "tools",
-		"tools: []\n---\nmodel: other": "single",
-		"model: true":                  "model",
-		"model: ' '":                   "model",
-		"maxTurns: 0":                  "maxTurns",
-		"maxTurns: -1":                 "maxTurns",
-		"maxTurns: 1.5":                "maxTurns",
+		"cwd: /":                        "cwd",
+		"tools: [":                      "yaml:",
+		"tools: null":                   "tools",
+		"tools: read":                   "tools",
+		"tools: [read, read]":           "tools",
+		"tools: []\ntools: [write]":     "tools",
+		"tools: []\n---\nmodel: other":  "single",
+		"model: true":                   "model",
+		"model: ' '":                    "model",
+		"maxTurns: 0":                   "maxTurns",
+		"maxTurns: -1":                  "maxTurns",
+		"maxTurns: 1.5":                 "maxTurns",
+		"heartbeat: false":              "heartbeat",
+		"heartbeat: {enabled: 'false'}": "heartbeat.enabled",
+		"heartbeat: {enabled: null}":    "heartbeat.enabled",
+		"heartbeat: {enabled: true, enabled: false}":   "heartbeat.enabled",
+		"heartbeat: {tools: [read]}":                   "heartbeat.tools",
+		"heartbeat: {interval: 0s}":                    "heartbeat.interval",
+		"heartbeat: {interval: -1m}":                   "heartbeat.interval",
+		"heartbeat: {interval: 30}":                    "heartbeat.interval",
+		"heartbeat: {enabled: false, interval: often}": "heartbeat.interval",
+		"heartbeat: {interval: 1m, interval: 2m}":      "heartbeat.interval",
 	} {
 		t.Run(body, func(t *testing.T) {
-			_, err := workspace.Load(settingsDir(t, body))
+			_, err := workspace.Load(t.Context(), settingsDir(t, body))
 			if err == nil || !strings.Contains(err.Error(), "agent.yaml") || !strings.Contains(err.Error(), want) {
 				t.Fatalf("want agent.yaml error naming %q, got %v", want, err)
 			}
 		})
+	}
+}
+
+func TestHeartbeatConfig(t *testing.T) {
+	host := flows.HeartbeatConfig{
+		Interval:    time.Hour,
+		AgentConfig: &flows.AgentLoopConfig{Model: "test/review", MaxTurns: 5},
+	}
+	for body, want := range map[string]time.Duration{
+		"tools: [read]":                             time.Hour,
+		"heartbeat: {enabled: true}":                time.Hour,
+		"heartbeat: {interval: 1m30s}":              90 * time.Second,
+		"heartbeat: {enabled: false, interval: 1m}": 0,
+	} {
+		t.Run(body, func(t *testing.T) {
+			def, err := workspace.Load(t.Context(), settingsDir(t, body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := def.HeartbeatConfig(host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			agent := cfg.AgentConfig
+			if cfg.Interval != want || agent.Model != "test/review" || agent.MaxTurns != 5 ||
+				agent.Tools == nil || len(agent.Tools) != 0 || host.AgentConfig.Tools != nil {
+				t.Fatalf("unexpected heartbeat: interval %v, agent %+v", cfg.Interval, agent)
+			}
+		})
+	}
+}
+
+func TestHeartbeatHostDisabled(t *testing.T) {
+	dir := settingsDir(t, "heartbeat: {interval: 1m}")
+	path := filepath.Join(dir, "heartbeat.md")
+	if err := os.WriteFile(path, []byte("Review tasks."), 0600); err != nil {
+		t.Fatal(err)
+	}
+	def, err := workspace.Load(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := def.HeartbeatConfig(flows.HeartbeatConfig{}); err != nil || cfg.Interval != 0 {
+		t.Fatalf("want disabled, got %v, %v", cfg.Interval, err)
+	}
+	def.Settings.Heartbeat.Enabled = new(true)
+	if _, err := def.HeartbeatConfig(flows.HeartbeatConfig{}); err == nil {
+		t.Fatal("accepted forbidden heartbeat")
+	}
+}
+
+func TestUnreadableHeartbeat(t *testing.T) {
+	dir := settingsDir(t, "heartbeat: {enabled: false}")
+	if err := os.Mkdir(filepath.Join(dir, "heartbeat.md"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := workspace.Load(t.Context(), dir); err == nil || !strings.Contains(err.Error(), "heartbeat.md") {
+		t.Fatalf("want heartbeat.md error, got %v", err)
 	}
 }
 
@@ -75,7 +149,7 @@ func TestChatConfigRejectsForbiddenOrUnavailableSettings(t *testing.T) {
 			t.Fatal("model called during setup")
 			return nil, nil
 		})
-	genkit.DefineTool(g, "write", "Write", func(*ai.ToolContext, string) (string, error) {
+	genkit.DefineTool(g, "write", "Write", func(*ai.ToolContext, fileInput) (string, error) {
 		t.Fatal("forbidden tool called")
 		return "", nil
 	})
@@ -87,7 +161,7 @@ func TestChatConfigRejectsForbiddenOrUnavailableSettings(t *testing.T) {
 		"tools: [read]":       "read",
 	} {
 		t.Run(body, func(t *testing.T) {
-			def, err := workspace.Load(settingsDir(t, body))
+			def, err := workspace.Load(t.Context(), settingsDir(t, body))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -117,7 +191,7 @@ func TestChatSettings(t *testing.T) {
 			defaults := flows.AgentLoopConfig{Model: "test/default", MaxTurns: 4, Tools: []string{"find", "read"}}
 			var calls int
 			for _, name := range defaults.Tools {
-				genkit.DefineTool(g, name, name, func(*ai.ToolContext, string) (string, error) {
+				genkit.DefineTool(g, name, name, func(*ai.ToolContext, fileInput) (string, error) {
 					if !slices.Contains(tc.tools, name) {
 						t.Errorf("executed excluded tool %s", name)
 					}
@@ -136,8 +210,11 @@ func TestChatSettings(t *testing.T) {
 						names = append(names, tool.Name)
 					}
 					slices.Sort(names)
-					if model != tc.model || !slices.Equal(names, tc.tools) {
-						t.Errorf("got %s %v, want %s %v", model, names, tc.model, tc.tools)
+					if model != tc.model {
+						t.Errorf("model = %s, want %s", model, tc.model)
+					}
+					if diff := cmp.Diff(tc.tools, names); diff != "" {
+						t.Errorf("model tools (-want +got):\n%s", diff)
 					}
 					prompt, _, _ := strings.Cut(req.Messages[0].Text(), "\nCurrent date:")
 					for _, name := range defaults.Tools {
@@ -146,13 +223,13 @@ func TestChatSettings(t *testing.T) {
 						}
 					}
 					if tc.call != "" {
-						part := ai.NewToolRequestPart(&ai.ToolRequest{Name: tc.call, Input: "file", Ref: fmt.Sprint(requests)})
+						part := ai.NewToolRequestPart(&ai.ToolRequest{Name: tc.call, Input: fileInput{Path: "file"}, Ref: fmt.Sprint(requests)})
 						return &ai.ModelResponse{Message: &ai.Message{Role: ai.RoleModel, Content: []*ai.Part{part}}}, nil
 					}
 					return &ai.ModelResponse{Message: ai.NewModelTextMessage("Ready."), FinishReason: ai.FinishReasonStop}, nil
 				})
 			}
-			def, err := workspace.Load(settingsDir(t, tc.settings))
+			def, err := workspace.Load(ctx, settingsDir(t, tc.settings))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -162,7 +239,8 @@ func TestChatSettings(t *testing.T) {
 			}
 			store := memory.NewSession(memory.WithTenantID("local"),
 				memory.WithCustomSessionOperator(memory.NewFileSessionOperator(t.TempDir(), "local")))
-			flow := flows.NewHandleMessageFlow(g, store, flows.WithCustomAgentConfig(cfg))
+			flow := flows.NewHandleMessageFlow(g, store, flows.WithCustomAgentConfig(cfg),
+				flows.WithHandleMessageGenerateOptions(ai.WithTools(genkit.LookupTool(g, "find"))))
 			_, err = flow.Run(ctx, &flows.HandleMessageInput{
 				SessionID: "test", TenantID: "local", Origin: memory.UIMessage, Content: *ai.NewUserTextMessage("Hello"),
 			})
@@ -172,7 +250,7 @@ func TestChatSettings(t *testing.T) {
 					t.Fatalf("want one permitted call and turn limit, got %d calls, %v", calls, err)
 				}
 			case "find":
-				if requests == 0 || calls != 0 {
+				if err != nil || requests != 1 || calls != 0 {
 					t.Fatalf("want blocked tool request, got %d requests and %d calls", requests, calls)
 				}
 			default:

@@ -378,7 +378,7 @@ AGENT_DIR=./reviewer READ_ONLY=1 task dev
 
 The TUI reads the file once at startup. If `AGENT_DIR` is unset or empty, it uses
 its built-in prompt and ignores local definitions. Selecting a role leaves the
-working directory, tool permissions, session history location and heartbeat unchanged.
+working directory and session history location unchanged. The host controls tool permissions.
 
 ### Restrict chat with agent.yaml
 
@@ -404,10 +404,47 @@ any tool restarts.
 The file cannot register tools, grant filesystem access or configure credentials.
 
 Other hosts can import `github.com/TheSlowpes/genkit-cowork/genkit-cowork/workspace`
-and call `workspace.Load(dir)`. After registering models and tools, call
+and call `workspace.Load(ctx, dir)`. Use `workspace.WithFileOperator` to supply
+a reader for both the definition and its skills. After registering models and tools, call
 `def.ChatConfig(g, defaults, additionalModels...)` with a `flows.AgentLoopConfig`
 whose `Tools` list contains only approved names. Pass the result to
-`flows.WithCustomAgentConfig`. The host controls per-message overrides.
+`flows.WithCustomAgentConfig`. Workspace chat and heartbeat configurations set
+`EnforceTools`, so the model sees only the approved list even when generation
+options supply other tools. Plain flow configurations retain Genkit's default
+dispatch behavior. The host controls per-message overrides.
+
+### Schedule a conversation review
+
+The TUI checks for outstanding tasks every 30 minutes. To change the schedule,
+add this section to `reviewer/agent.yaml`:
+
+```yaml
+heartbeat:
+  enabled: true
+  interval: 5m
+```
+
+Save the review prompt in `reviewer/heartbeat.md`:
+
+```markdown
+Review the conversation for overdue tasks. Name the next action for each one.
+If nothing is overdue, reply with HEARTBEAT_OK.
+```
+
+Restart with `AGENT_DIR=./reviewer task dev` and mention an overdue task.
+The next review sends alerts to the same terminal. `HEARTBEAT_OK` stays silent.
+Only reviews receive `heartbeat.md`. The TUI uses Flash, five turns and no tools
+for reviews, regardless of chat settings.
+
+Each file and setting is optional. Set `enabled: false` to skip scheduling.
+Use a positive Go duration such as `30s` or `1h15m`. Invalid intervals and
+unreadable or blank prompts stop startup even when reviews are disabled.
+
+Other hosts call `cfg, err := def.HeartbeatConfig(defaults)` with a separate
+`flows.HeartbeatConfig`. Check the error and start `flows.NewHeartbeat` only
+when `cfg.Interval > 0`. A nonpositive host interval disables scheduling and
+rejects explicit `enabled: true`. Only tools in `defaults.AgentConfig.Tools`
+are available to reviews.
 
 ### Add team guidance
 
@@ -432,7 +469,7 @@ Hosts that build their own prompt can set a different limit and pass
 `def.ContextFiles` to `flows.SystemPromptOptions.ContextFiles`:
 
 ```go
-def, err := workspace.Load(dir, workspace.WithContextByteLimit(32<<10))
+def, err := workspace.Load(ctx, dir, workspace.WithContextByteLimit(32<<10))
 if err != nil {
     return nil, err
 }
@@ -441,6 +478,36 @@ return flows.BuildSystemPrompt(flows.SystemPromptOptions{
     ContextFiles: def.ContextFiles,
 }), nil
 ```
+
+### Package a procedure with the TUI agent
+
+Save `reviewer/skills/claim-review/SKILL.md` beside the agent's other files:
+
+```markdown
+---
+name: claim-review
+description: Check a claim summary for missing details.
+---
+List the policy number and loss date. Ask for any missing value.
+```
+
+Set `tools: [resolve-skill]` in `reviewer/agent.yaml`. With `READ_ONLY` unset,
+run `AGENT_DIR=./reviewer task dev` and ask: "Use claim-review on this summary:
+policy 123, windshield damage." The model sees the name and description first
+and can request the procedure by name.
+
+The TUI accepts all valid skills under the selected agent's `skills/` directory.
+It never searches the launch directory for other skills. Omit `tools` to include
+the resolver when skills are available. Requesting it explicitly without a valid
+skill or with `READ_ONLY=1` stops startup.
+
+Discovery skips skills with blank bodies. The resolver reads the full body
+when called, so changes to the procedure take effect without restarting.
+
+Hosts that permit the resolver can call `def.DefineSkillTool(ctx, g, "claim-review")`
+before `ChatConfig` to restrict discovery and lookup to that name. Check the
+error and append `tool.Name()` to `defaults.Tools` only for a non-nil tool.
+Omitting the names allows all packaged skills.
 
 ## Skills
 

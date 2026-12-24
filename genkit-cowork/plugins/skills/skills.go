@@ -18,6 +18,7 @@ package skills
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -26,9 +27,14 @@ import (
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/core/api"
 	"github.com/firebase/genkit/go/genkit"
+
+	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/utils"
 )
 
 const provider = "skills"
+
+// ResolverName identifies the skill tool in host tool policies.
+const ResolverName = "resolve-skill"
 
 var _ api.Plugin = (*Skills)(nil)
 
@@ -80,6 +86,9 @@ type SkillToolOutput struct {
 // Skills is the configuration for the plugin.
 // Pass it to genkit.WithPlugins() to register all skills from a directory.
 type Skills struct {
+	// Files supplies discovery and lazy reads. Nil uses the local filesystem.
+	Files utils.FileOperator
+
 	// SkillsDir is the absolute or relative path to the directory containing skill subdirectories.
 	// When empty, Init walks defaultSkillsDirs and picks the first existing one.
 	SkillsDir string
@@ -120,11 +129,14 @@ func (s *Skills) Init(ctx context.Context) []api.Action {
 		panic("Skills plugin Init called more than once")
 	}
 	s.initted = true
+	if s.Files == nil {
+		s.Files = utils.LocalFiles{}
+	}
 
 	// Resolve skills directory.
 	if s.SkillsDir == "" {
 		for _, dir := range defaultSkillsDirs {
-			info, err := os.Stat(dir)
+			info, err := s.Files.Stat(ctx, dir)
 			if err == nil && info.IsDir() {
 				s.SkillsDir = dir
 				break
@@ -137,15 +149,7 @@ func (s *Skills) Init(ctx context.Context) []api.Action {
 		return nil
 	}
 
-	info, err := os.Stat(s.SkillsDir)
-	if err != nil {
-		panic("Skills plugin: skills dir does not exist or is unreadable: " + err.Error())
-	}
-	if !info.IsDir() {
-		panic("Skills plugin: skills dir path exists but is not a directory")
-	}
-
-	skills, err := discoverSkills(s.SkillsDir)
+	skills, err := discoverSkills(ctx, s.Files, s.SkillsDir)
 	if err != nil {
 		panic("Skills plugin: failed to read skills dir: " + err.Error())
 	}
@@ -198,6 +202,27 @@ func (s *Skills) buildSkillsDescription() string {
 	return sb.String()
 }
 
+// DefineFromDir registers the resolver for an explicit directory without
+// searching default locations. It returns nil if the directory is missing
+// or no skills match. As with Skills.AllowedSkills, no names means allow all.
+func (s *Skills) DefineFromDir(ctx context.Context, g *genkit.Genkit) (ai.Tool, error) {
+	if s.Files == nil {
+		s.Files = utils.LocalFiles{}
+	}
+	cache, err := discoverSkills(ctx, s.Files, s.SkillsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	s.cache = cache
+	if len(s.ListSkills()) == 0 {
+		return nil, nil
+	}
+	return s.SkillTool(g), nil
+}
+
 // SkillTool returns a single Genkit tool that exposes all available skills.
 // The tool description is generated at registration time and lists every
 // visible skill (name + description) so the model can decide which one to
@@ -211,7 +236,7 @@ func (s *Skills) SkillTool(g *genkit.Genkit) ai.Tool {
 
 	return genkit.DefineMultipartTool(
 		g,
-		"resolve-skill",
+		ResolverName,
 		description,
 		func(ctx *ai.ToolContext, name string) (*ai.MultipartToolResponse, error) {
 			meta := findSkill(skills, name)
@@ -219,7 +244,7 @@ func (s *Skills) SkillTool(g *genkit.Genkit) ai.Tool {
 				return nil, fmt.Errorf("no skill found with name %q", name)
 			}
 
-			body, err := loadSkillBody(meta.dir)
+			body, err := loadSkillBody(ctx.Context, s.Files, meta.dir)
 			if err != nil {
 				return nil, fmt.Errorf("load skill body for %s: %w", name, err)
 			}

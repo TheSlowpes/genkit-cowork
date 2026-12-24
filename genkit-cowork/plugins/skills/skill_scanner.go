@@ -17,19 +17,19 @@
 package skills
 
 import (
+	"context"
 	"fmt"
-	"os"
+	"path/filepath"
+
+	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/utils"
 )
 
 // discoverSkills walks the top level of dir, attempts to parse a SKILL.md
 // in each subdirectory, and returns all successfully loaded skills.
 //
-// Subdirectories with missing or invalid SKILL.md files are logged and skipped —
-// they will never cause the plugin to fail on startup.
-//
-// Returns an error only if dir itself cannot be read.
-func discoverSkills(dir string) ([]*SkillDefinition, error) {
-	entries, err := os.ReadDir(dir)
+// Missing or invalid skills are skipped. Cancellation stops discovery.
+func discoverSkills(ctx context.Context, op utils.FileOperator, dir string) ([]*SkillDefinition, error) {
+	entries, err := op.ReadDir(ctx, dir)
 	if err != nil {
 		return nil, fmt.Errorf("read skills directory %s: %w", dir, err)
 	}
@@ -41,9 +41,10 @@ func discoverSkills(dir string) ([]*SkillDefinition, error) {
 			continue
 		}
 
-		skillDir := fmt.Sprintf("%s/%s", dir, entry.Name())
-
-		meta, err := parseSkillMetadata(skillDir)
+		meta, err := parseSkillMetadata(ctx, op, filepath.Join(dir, entry.Name()))
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err != nil {
 			continue
 		}

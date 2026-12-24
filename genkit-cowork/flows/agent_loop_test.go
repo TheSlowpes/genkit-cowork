@@ -27,7 +27,9 @@ import (
 	"testing"
 
 	"github.com/firebase/genkit/go/ai"
+	"github.com/firebase/genkit/go/core"
 	"github.com/firebase/genkit/go/genkit"
+	"github.com/google/go-cmp/cmp"
 )
 
 // --- Test Tool Input Types ---
@@ -133,15 +135,25 @@ func toolCallResponse(calls ...ai.ToolRequest) *ai.ModelResponse {
 func TestAgentLoopToolPolicyJSON(t *testing.T) {
 	ctx := t.Context()
 	g := newGenkitInstance(ctx)
-	mockDefineModel(g, "json", func(context.Context, *ai.ModelRequest, ai.ModelStreamCallback) (*ai.ModelResponse, error) {
+	calls := countFileCalls(g)
+	mockDefineModel(g, "json", func(_ context.Context, req *ai.ModelRequest, _ ai.ModelStreamCallback) (*ai.ModelResponse, error) {
+		if len(req.Messages) == 1 {
+			return toolCallResponse(ai.ToolRequest{Name: "write", Input: ReadInput{Path: "file"}, Ref: "1"}), nil
+		}
 		return textResponse("ok"), nil
 	})
 	loop := NewAgentLoop(g)
+	invalid := []byte(`{"sessionID":"json","messages":[],"config":{"model":"test/json","tools":"write"}}`)
+	var schemaErr *core.SchemaValidationError
+	if _, err := loop.RunJSON(ctx, invalid, nil); !errors.As(err, &schemaErr) {
+		t.Fatalf("want schema validation error for scalar tools, got %v", err)
+	}
 	for _, tools := range [][]string{nil, {}} {
+		cfg := AgentLoopConfig{Model: "test/json", Tools: tools, EnforceTools: tools != nil}
 		data, err := json.Marshal(AgentLoopInput{
 			SessionID: "json",
 			Messages:  []*ai.Message{ai.NewUserTextMessage("Hi")},
-			Config:    AgentLoopConfig{Model: "test/json", Tools: tools},
+			Config:    cfg,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -150,35 +162,63 @@ func TestAgentLoopToolPolicyJSON(t *testing.T) {
 		if err := json.Unmarshal(data, &got); err != nil {
 			t.Fatal(err)
 		}
-		if (got.Config.Tools == nil) != (tools == nil) || len(got.Config.Tools) != 0 {
-			t.Errorf("round trip tools = %#v, want %#v", got.Config.Tools, tools)
+		if diff := cmp.Diff(cfg, got.Config); diff != "" {
+			t.Errorf("round trip config (-want +got):\n%s", diff)
 		}
 		if _, err := loop.RunJSON(ctx, data, nil); err != nil {
 			t.Errorf("RunJSON with tools %#v: %v", tools, err)
 		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("expected only the unrestricted request to execute, got %d calls", got)
+		}
+	}
+}
+
+func countFileCalls(g *genkit.Genkit) *atomic.Int32 {
+	var calls atomic.Int32
+	for _, name := range []string{"write", "delete"} {
+		genkit.DefineTool(g, name, name, func(*ai.ToolContext, ReadInput) (string, error) {
+			calls.Add(1)
+			return "ok", nil
+		})
+	}
+	return &calls
+}
+
+func TestAgentLoopDefaultAllowsRegistryDispatch(t *testing.T) {
+	ctx := t.Context()
+	g := newGenkitInstance(ctx)
+	calls := countFileCalls(g)
+	mockDefineModel(g, "default", func(_ context.Context, req *ai.ModelRequest, _ ai.ModelStreamCallback) (*ai.ModelResponse, error) {
+		if len(req.Messages) == 1 {
+			return toolCallResponse(ai.ToolRequest{Name: "delete", Input: ReadInput{Path: "file"}, Ref: "1"}), nil
+		}
+		return textResponse("done"), nil
+	})
+	_, err := NewAgentLoop(g).Run(ctx, &AgentLoopInput{
+		SessionID: "default",
+		Messages:  []*ai.Message{ai.NewUserTextMessage("Delete file")},
+		Config:    AgentLoopConfig{Model: "test/default", Tools: []string{"write"}},
+	})
+	if err != nil || calls.Load() != 1 {
+		t.Fatalf("registry dispatch: calls = %d, want 1, error = %v", calls.Load(), err)
 	}
 }
 
 func TestAgentLoopRejectsMixedToolRequestsBeforeExecution(t *testing.T) {
 	ctx := t.Context()
 	g := newGenkitInstance(ctx)
-	var calls atomic.Int32
-	for _, name := range []string{"write", "delete"} {
-		genkit.DefineTool(g, name, name, func(*ai.ToolContext, string) (string, error) {
-			calls.Add(1)
-			return "ok", nil
-		})
-	}
+	calls := countFileCalls(g)
 	mockDefineModel(g, "mixed", func(context.Context, *ai.ModelRequest, ai.ModelStreamCallback) (*ai.ModelResponse, error) {
 		return toolCallResponse(
-			ai.ToolRequest{Name: "delete", Input: "file", Ref: "1"},
-			ai.ToolRequest{Name: "write", Input: "file", Ref: "2"},
+			ai.ToolRequest{Name: "delete", Input: ReadInput{Path: "file"}, Ref: "1"},
+			ai.ToolRequest{Name: "write", Input: ReadInput{Path: "file"}, Ref: "2"},
 		), nil
 	})
 	out, err := NewAgentLoop(g).Run(ctx, &AgentLoopInput{
 		SessionID: "mixed",
 		Messages:  []*ai.Message{ai.NewUserTextMessage("Update file")},
-		Config:    AgentLoopConfig{Model: "test/mixed", Tools: []string{"write"}},
+		Config:    AgentLoopConfig{Model: "test/mixed", Tools: []string{"write"}, EnforceTools: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -194,24 +234,18 @@ func TestAgentLoopRejectsMixedToolRequestsBeforeExecution(t *testing.T) {
 func TestAgentLoopRejectsMixedToolRestartsBeforeExecution(t *testing.T) {
 	ctx := t.Context()
 	g := newGenkitInstance(ctx)
-	var calls atomic.Int32
-	for _, name := range []string{"write", "delete"} {
-		genkit.DefineTool(g, name, name, func(*ai.ToolContext, string) (string, error) {
-			calls.Add(1)
-			return "ok", nil
-		})
-	}
+	calls := countFileCalls(g)
 	mockDefineModel(g, "resume", func(context.Context, *ai.ModelRequest, ai.ModelStreamCallback) (*ai.ModelResponse, error) {
 		return textResponse("done"), nil
 	})
 	pending := toolCallResponse(
-		ai.ToolRequest{Name: "write", Input: "file", Ref: "1"},
-		ai.ToolRequest{Name: "delete", Input: "file", Ref: "2"},
+		ai.ToolRequest{Name: "write", Input: ReadInput{Path: "file"}, Ref: "1"},
+		ai.ToolRequest{Name: "delete", Input: ReadInput{Path: "file"}, Ref: "2"},
 	).Message
 	_, err := NewAgentLoop(g).Run(ctx, &AgentLoopInput{
 		SessionID:    "resume",
 		Messages:     []*ai.Message{ai.NewUserTextMessage("Update file"), pending},
-		Config:       AgentLoopConfig{Model: "test/resume", Tools: []string{"write"}},
+		Config:       AgentLoopConfig{Model: "test/resume", Tools: []string{"write"}, EnforceTools: true},
 		ToolRestarts: pending.Content,
 	})
 	if err == nil || !strings.Contains(err.Error(), `restart batch: tool "delete" is not permitted`) {

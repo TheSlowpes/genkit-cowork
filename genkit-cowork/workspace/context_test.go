@@ -35,7 +35,7 @@ func TestContextByteLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	def, err := workspace.Load(dir, workspace.WithContextByteLimit(5))
+	def, err := workspace.Load(t.Context(), dir, workspace.WithContextByteLimit(5))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func TestContextByteLimit(t *testing.T) {
 		t.Fatalf("exact fit: got %+v", def.ContextFiles)
 	}
 	for limit, want := range map[int64]string{-1: "nonnegative", 0: "a.md", 4: "b.md"} {
-		if _, err := workspace.Load(dir, workspace.WithContextByteLimit(limit)); err == nil || !strings.Contains(err.Error(), want) {
+		if _, err := workspace.Load(t.Context(), dir, workspace.WithContextByteLimit(limit)); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("limit %d: got %v, want error containing %q", limit, err, want)
 		}
 	}
@@ -61,7 +61,7 @@ func TestUnreadableContext(t *testing.T) {
 	if err := os.Symlink("absent", path); err != nil {
 		t.Skip(err)
 	}
-	if _, err := workspace.Load(dir); err == nil || !strings.Contains(err.Error(), path) {
+	if _, err := workspace.Load(t.Context(), dir); err == nil || !strings.Contains(err.Error(), path) {
 		t.Fatalf("want error naming %s, got %v", path, err)
 	}
 }

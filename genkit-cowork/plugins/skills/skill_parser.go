@@ -18,12 +18,16 @@ package skills
 
 import (
 	"bufio"
+	"context"
 	"fmt"
-	"os"
+	"io"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/utils"
 )
 
 const skillFileName = "SKILL.md"
@@ -32,25 +36,26 @@ const skillFileName = "SKILL.md"
 // extracts the YAML frontmatter block, and returns a populated SkillDefinition.
 //
 // It expects the file to start with a "---" delimiter line, followed by
-// YAML content, and closed by a second "---" line. Content after the
-// closing delimiter is ignored at this stage (loaded later by ResolveSkill).
+// YAML content, and closed by a second "---" line. Discovery stops at the
+// first non-space character of the body. SkillTool loads the body on demand.
 //
 // Returns an error if:
 //   - The file cannot be opened
 //   - No valid frontmatter block is found
 //   - The YAML is malformed
 //   - Required fields (name, description) are missing
-func parseSkillMetadata(dir string) (*SkillDefinition, error) {
+func parseSkillMetadata(ctx context.Context, op utils.FileOperator, dir string) (*SkillDefinition, error) {
 	path := filepath.Join(dir, skillFileName)
 
-	file, err := os.Open(path)
+	file, err := op.Open(ctx, path)
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", path, err)
 	}
 	defer file.Close()
 
 	// Extract the raw YAML between the two "---" delimiters.
-	raw, err := extractFrontMatter(file)
+	reader := bufio.NewReader(file)
+	raw, err := extractFrontMatter(reader)
 	if err != nil {
 		return nil, fmt.Errorf("extract frontmatter from %s: %w", path, err)
 	}
@@ -64,12 +69,24 @@ func parseSkillMetadata(dir string) (*SkillDefinition, error) {
 	if err := validateSkillMeta(&meta, path); err != nil {
 		return nil, err
 	}
+	for {
+		r, _, err := reader.ReadRune()
+		if err == io.EOF {
+			return nil, fmt.Errorf("skill body is empty in %s", path)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !unicode.IsSpace(r) {
+			break
+		}
+	}
 
 	// store the directory so ResolveSkill can load the full content later
 	meta.dir = dir
 
 	// store the full contents of the skill folder
-	files, err := os.ReadDir(dir)
+	files, err := op.ReadDir(ctx, dir)
 	if err != nil {
 		return nil, fmt.Errorf("read skill directory %s: %w", dir, err)
 	}
@@ -79,7 +96,7 @@ func parseSkillMetadata(dir string) (*SkillDefinition, error) {
 	for _, file := range files {
 		if file.IsDir() {
 			subdirPath := filepath.Join(dir, file.Name())
-			subFiles, err := os.ReadDir(subdirPath)
+			subFiles, err := op.ReadDir(ctx, subdirPath)
 			if err != nil {
 				continue
 			}
@@ -93,31 +110,28 @@ func parseSkillMetadata(dir string) (*SkillDefinition, error) {
 	return &meta, nil
 }
 
-// extractFrontmatter scans a file and returns the raw YAML string
-// between the opening and closing "---" delimiters.
-func extractFrontMatter(file *os.File) (string, error) {
-	scanner := bufio.NewScanner(file)
-
-	if !scanner.Scan() || strings.TrimSpace(scanner.Text()) != "---" {
+// extractFrontMatter leaves the reader positioned at the Markdown body.
+func extractFrontMatter(reader *bufio.Reader) (string, error) {
+	line, err := reader.ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "---" {
 		return "", fmt.Errorf("missing opening '---' delimiter")
 	}
 
 	var sb strings.Builder
 
-	for scanner.Scan() {
-		line := scanner.Text()
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil && err != io.EOF {
+			return "", err
+		}
 		if strings.TrimSpace(line) == "---" {
 			return sb.String(), nil
 		}
+		if err == io.EOF {
+			return "", fmt.Errorf("frontmatter was never closed with '---' delimiter")
+		}
 		sb.WriteString(line)
-		sb.WriteByte('\n')
 	}
-
-	if err := scanner.Err(); err != nil {
-		return "", fmt.Errorf("scanning file: %w", err)
-	}
-
-	return "", fmt.Errorf("frontmatter was never closed with '---' delimiter")
 }
 
 func validateSkillMeta(meta *SkillDefinition, path string) error {
@@ -130,38 +144,25 @@ func validateSkillMeta(meta *SkillDefinition, path string) error {
 	return nil
 }
 
-// loadSkillBody reads the full Markdown body of a SKILL.md file —
-// Called lazily by ResolveAction, not during initial scanning.
-func loadSkillBody(dir string) (string, error) {
+// loadSkillBody reads the Markdown after frontmatter when the resolver runs.
+func loadSkillBody(ctx context.Context, op utils.FileOperator, dir string) (string, error) {
 	path := filepath.Join(dir, skillFileName)
 
-	file, err := os.Open(path)
+	file, err := op.Open(ctx, path)
 	if err != nil {
 		return "", fmt.Errorf("open %s: %w", path, err)
 	}
 	defer file.Close()
 
-	scanner := bufio.NewScanner(file)
-	delimCount := 0
-	var sb strings.Builder
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.TrimSpace(line) == "---" {
-			delimCount++
-			continue
-		}
-		if delimCount >= 2 {
-			sb.WriteString(line)
-			sb.WriteByte('\n')
-		}
+	reader := bufio.NewReader(file)
+	if _, err := extractFrontMatter(reader); err != nil {
+		return "", err
 	}
-
-	if err := scanner.Err(); err != nil {
-		return "", fmt.Errorf("scanning file: %w", err)
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return "", err
 	}
-
-	body := strings.TrimSpace(sb.String())
+	body := strings.TrimSpace(strings.ReplaceAll(string(data), "\r\n", "\n"))
 	if body == "" {
 		return "", fmt.Errorf("skill body is empty in %s", path)
 	}

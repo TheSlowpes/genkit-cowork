@@ -17,16 +17,17 @@
 package workspace
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"math"
-	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/flows"
+	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/utils"
 )
 
 // DefaultContextByteLimit allows 64 KiB of context file contents per definition.
@@ -38,12 +39,12 @@ func WithContextByteLimit(limit int64) LoadOption {
 	return func(o *loadOptions) { o.contextLimit = limit }
 }
 
-func loadContext(dir string, limit int64) ([]flows.ContextFile, error) {
+func loadContext(ctx context.Context, op utils.FileOperator, dir string, limit int64) ([]flows.ContextFile, error) {
 	if limit < 0 {
 		return nil, fmt.Errorf("context byte limit must be nonnegative, got %d", limit)
 	}
 	// ReadDir returns entries sorted by filename.
-	entries, err := os.ReadDir(dir)
+	entries, err := op.ReadDir(ctx, dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -61,7 +62,7 @@ func loadContext(dir string, limit int64) ([]flows.ContextFile, error) {
 		if !entry.Type().IsRegular() {
 			return nil, fmt.Errorf("%s: expected a regular Markdown file", path)
 		}
-		data, err := readContextFile(path, remaining)
+		data, err := readContextFile(ctx, op, path, remaining)
 		if err != nil {
 			return nil, fmt.Errorf("load agent context %s: %w", path, err)
 		}
@@ -74,8 +75,8 @@ func loadContext(dir string, limit int64) ([]flows.ContextFile, error) {
 	return files, nil
 }
 
-func readContextFile(path string, remaining int64) ([]byte, error) {
-	f, err := os.Open(path)
+func readContextFile(ctx context.Context, op utils.FileOperator, path string, remaining int64) ([]byte, error) {
+	f, err := op.Open(ctx, path)
 	if err != nil {
 		return nil, err
 	}
