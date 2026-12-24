@@ -442,6 +442,33 @@ return flows.BuildSystemPrompt(flows.SystemPromptOptions{
 }), nil
 ```
 
+### Package a procedure with the TUI agent
+
+Save `reviewer/skills/claim-review/SKILL.md` beside the agent's other files:
+
+```markdown
+---
+name: claim-review
+description: Check a claim summary for missing details.
+---
+List the policy number and loss date. Ask for any missing value.
+```
+
+Set `tools: [resolve-skill]` in `reviewer/agent.yaml`. With `READ_ONLY` unset,
+run `AGENT_DIR=./reviewer task dev` and ask: "Use claim-review on this summary:
+policy 123, windshield damage." The model sees the name and description first
+and can request the procedure by name.
+
+The TUI accepts all valid skills under the selected agent's `skills/` directory.
+It never searches the launch directory for other skills. Omit `tools` to include
+the resolver when skills are available. Requesting it explicitly without a valid
+skill or with `READ_ONLY=1` stops startup.
+
+Hosts that permit the resolver can call `def.DefineSkillTool(g, "claim-review")`
+before `ChatConfig` to restrict discovery and lookup to that name. Check the
+error and append `tool.Name()` to `defaults.Tools` only for a non-nil tool.
+Omitting the names allows all packaged skills.
+
 ## Skills
 
 Skills are domain-specific knowledge modules discovered from a directory of `SKILL.md` files. The skills system is implemented as a Genkit plugin.

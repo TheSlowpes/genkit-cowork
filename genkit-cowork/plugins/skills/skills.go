@@ -18,6 +18,7 @@ package skills
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -29,6 +30,9 @@ import (
 )
 
 const provider = "skills"
+
+// ResolverName identifies the skill tool in host tool policies.
+const ResolverName = "resolve-skill"
 
 var _ api.Plugin = (*Skills)(nil)
 
@@ -198,6 +202,24 @@ func (s *Skills) buildSkillsDescription() string {
 	return sb.String()
 }
 
+// DefineFromDir registers the resolver for an explicit directory without
+// searching default locations. It returns nil if the directory is missing
+// or no skills match. As with Skills.AllowedSkills, no names means allow all.
+func DefineFromDir(g *genkit.Genkit, dir string, allowed ...string) (ai.Tool, error) {
+	cache, err := discoverSkills(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	s := &Skills{SkillsDir: dir, AllowedSkills: allowed, cache: cache}
+	if len(s.ListSkills()) == 0 {
+		return nil, nil
+	}
+	return s.SkillTool(g), nil
+}
+
 // SkillTool returns a single Genkit tool that exposes all available skills.
 // The tool description is generated at registration time and lists every
 // visible skill (name + description) so the model can decide which one to
@@ -211,7 +233,7 @@ func (s *Skills) SkillTool(g *genkit.Genkit) ai.Tool {
 
 	return genkit.DefineMultipartTool(
 		g,
-		"resolve-skill",
+		ResolverName,
 		description,
 		func(ctx *ai.ToolContext, name string) (*ai.MultipartToolResponse, error) {
 			meta := findSkill(skills, name)

@@ -33,6 +33,8 @@
 // Write the role in reviewer/instructions.md. Add a rule in reviewer/context/team.md
 // and ask which rule applies. Context files share a 64 KiB limit.
 // Add "tools: [find]" to reviewer/agent.yaml to restrict chat to file discovery.
+// For packaged procedures, use "tools: [resolve-skill]" and ask chat to load
+// a skill from reviewer/skills/<name>/SKILL.md with READ_ONLY unset.
 package main
 
 import (
@@ -157,6 +159,14 @@ func main() {
 		tools.NewSearchSessionMemoryTool(g, vectorOperator)
 		tools.NewSearchTenantMemoryTool(g, vectorOperator)
 		agentTools = []string{"bash", "find", "read", "edit", "write", "search-session-memory", "search-tenant-memory"}
+		resolver, err := def.DefineSkillTool(g)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "AGENT_DIR: %v\n", err)
+			os.Exit(1)
+		}
+		if resolver != nil {
+			agentTools = append(agentTools, resolver.Name())
+		}
 	}
 
 	// 4. Build the chat configuration. Heartbeat has its own prompt and turn limit.

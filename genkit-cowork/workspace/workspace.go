@@ -14,17 +14,22 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Package workspace loads a trusted role and optional context, and checks chat
-// settings against host policy.
+// Package workspace loads a trusted role, context and packaged skills, and
+// checks chat settings against host policy.
 package workspace
 
 import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/firebase/genkit/go/ai"
+	"github.com/firebase/genkit/go/genkit"
+
 	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/flows"
+	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/plugins/skills"
 )
 
 // Definition describes the agent's role independently of host permissions and storage.
@@ -34,6 +39,7 @@ type Definition struct {
 	Settings     Settings
 	// ContextFiles holds direct Markdown documents in ascending filename order.
 	ContextFiles []flows.ContextFile
+	skillsDir    string
 }
 
 // LoadOption configures how the host loads a definition.
@@ -70,5 +76,20 @@ func Load(dir string, opts ...LoadOption) (Definition, error) {
 	if err != nil {
 		return Definition{}, err
 	}
-	return Definition{Instructions: instructions, ContextFiles: files, Settings: settings}, nil
+	skillsDir, err := filepath.Abs(filepath.Join(dir, "skills"))
+	if err != nil {
+		return Definition{}, fmt.Errorf("resolve skills directory: %w", err)
+	}
+	return Definition{Instructions: instructions, ContextFiles: files, Settings: settings, skillsDir: skillsDir}, nil
+}
+
+// DefineSkillTool registers resolve-skill for the selected definition when
+// agent.yaml permits it and at least one valid skill is available. An omitted
+// allowlist permits all local skills. Call only if the host permits the tool,
+// and add its name to ChatConfig defaults only when the returned tool is non-nil.
+func (d Definition) DefineSkillTool(g *genkit.Genkit, allowed ...string) (ai.Tool, error) {
+	if d.skillsDir == "" || (d.Settings.Tools != nil && !slices.Contains(d.Settings.Tools, skills.ResolverName)) {
+		return nil, nil
+	}
+	return skills.DefineFromDir(g, d.skillsDir, allowed...)
 }

@@ -16,4 +16,5 @@
 
 // Package skills provides a Genkit plugin for discovering and resolving
 // Markdown-based skills from SKILL.md files.
+// DefineFromDir limits discovery to one optional directory.
 package skills

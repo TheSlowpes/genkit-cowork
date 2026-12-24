@@ -130,8 +130,7 @@ func validateSkillMeta(meta *SkillDefinition, path string) error {
 	return nil
 }
 
-// loadSkillBody reads the full Markdown body of a SKILL.md file —
-// Called lazily by ResolveAction, not during initial scanning.
+// loadSkillBody reads the Markdown after frontmatter when the resolver runs.
 func loadSkillBody(dir string) (string, error) {
 	path := filepath.Join(dir, skillFileName)
 
@@ -147,7 +146,7 @@ func loadSkillBody(dir string) (string, error) {
 
 	for scanner.Scan() {
 		line := scanner.Text()
-		if strings.TrimSpace(line) == "---" {
+		if delimCount < 2 && strings.TrimSpace(line) == "---" {
 			delimCount++
 			continue
 		}
