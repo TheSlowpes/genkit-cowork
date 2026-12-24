@@ -14,7 +14,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build linux || darwin
+//go:build linux || darwin || windows
 
 package tools
 
@@ -46,15 +46,16 @@ type confinedBashOperator struct {
 }
 
 // NewConfinedBashOperator grants a Bash operator read and write access to a
-// disk directory on Linux or macOS. Use it with WithCustomBashOperator and
-// pass the workspace directory, or a subdirectory, to NewBashTool.
-// The grant stays bound to the directory opened at construction, even if
-// the configured host path is renamed or a symlink is retargeted later.
+// disk directory on Linux, macOS, or Windows. Use it with WithCustomBashOperator.
+// Pass the workspace directory, or a subdirectory, to NewBashTool.
+// The grant stays bound to the directory opened at construction. On Windows
+// the open handle also prevents the directory itself from being renamed.
 //
-// Scripts see the grant at /workspace. Each call starts a fresh shell with
-// virtual environment defaults and any explicit overrides. The operator
-// executes only shell builtins and selected Go commands, with no network
-// client or host process execution. It runs in process in trusted applications.
+// Scripts see the grant at the default guest mount, /workspace. Each call
+// starts a fresh shell with virtual environment defaults and any explicit
+// overrides. The operator executes only shell builtins and selected Go
+// commands, with no network client or host process execution. It runs in
+// process in trusted applications.
 func NewConfinedBashOperator(workspace string) (BashOperator, error) {
 	grant, err := NewWorkspace(workspace)
 	if err != nil {
@@ -144,7 +145,8 @@ func (o *confinedBashOperator) Exec(ctx context.Context, cmd, cwd string, timeou
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", -1, fmt.Errorf("bash working directory is outside the workspace")
 	}
-	workDir := path.Join(o.mount, filepath.ToSlash(rel))
+	guestDir := path.Join("/", filepath.ToSlash(rel))
+	workDir := path.Join(o.mount, guestDir)
 
 	var duration time.Duration
 	if timeout != nil {
@@ -168,7 +170,15 @@ func (o *confinedBashOperator) Exec(ctx context.Context, cmd, cwd string, timeou
 
 	// gbash initializes the requested work directory if it is missing.
 	// Check it first so a hook can only select an existing directory.
-	info, err := o.root.Stat(rel)
+	workspace := bashWorkspace{root: o.root}
+	resolved, err := workspace.Realpath(ctx, guestDir)
+	if err != nil {
+		return "", -1, fmt.Errorf("open bash working directory: %w", err)
+	}
+	if resolved != guestDir {
+		return "", -1, fmt.Errorf("bash working directory uses a filesystem link: %s", workDir)
+	}
+	info, err := workspace.Stat(ctx, guestDir)
 	if err != nil {
 		return "", -1, fmt.Errorf("open bash working directory: %w", err)
 	}

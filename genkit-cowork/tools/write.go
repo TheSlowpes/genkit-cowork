@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 
 	"github.com/firebase/genkit/go/ai"
@@ -74,30 +75,41 @@ func NewWriteTool(g *genkit.Genkit, cwd string, opts ...WriteToolOption) ai.Tool
 		opt(&options)
 	}
 
+	return defineWriteTool(g, "", func(ctx *ai.ToolContext, input WriteToolInput) (string, error) {
+		return performWrite(ctx, input, cwd, &options)
+	})
+}
+
+// NewWorkspaceWriteTool registers the write tool for creating or overwriting
+// files in the workspace. It accepts relative paths and absolute paths under
+// the guest mount, and creates parent directories within the workspace.
+func NewWorkspaceWriteTool(g *genkit.Genkit, workspace *Workspace) ai.Tool {
+	return defineWriteTool(g, workspace.pathDescription(), func(ctx *ai.ToolContext, input WriteToolInput) (string, error) {
+		name, err := workspace.resolve(input.Path)
+		if err != nil {
+			return "", fmt.Errorf("cannot write file: %w", err)
+		}
+		operator := workspaceFileOperator{root: workspace.root, create: true}
+		return writeFile(ctx, input, name, path.Join(workspace.guestPath, name), operator)
+	})
+}
+
+func defineWriteTool(g *genkit.Genkit, pathDescription string, handler func(*ai.ToolContext, WriteToolInput) (string, error)) ai.Tool {
 	description := "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories."
-	return genkit.DefineTool(
-		g,
-		"write",
-		description,
-		func(ctx *ai.ToolContext, input WriteToolInput) (string, error) {
-			return performWrite(ctx, input, cwd, &options)
-		},
-	)
+	return genkit.DefineTool(g, "write", description+pathDescription, handler)
 }
 
 func performWrite(ctx context.Context, input WriteToolInput, cwd string, options *writeToolOptions) (string, error) {
-	ops := options.operator
+	name := resolveToCwd(input.Path, cwd)
+	return writeFile(ctx, input, name, name, options.operator)
+}
 
-	// Resolve path relative to cwd
-	absolutePath := resolveToCwd(input.Path, cwd)
-
-	dir := filepath.Dir(absolutePath)
-
+func writeFile(ctx context.Context, input WriteToolInput, name, displayName string, ops WriteOperator) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", fmt.Errorf("operation cancelled")
 	}
 
-	if err := ops.MkdirAll(ctx, dir); err != nil {
+	if err := ops.MkdirAll(ctx, filepath.Dir(name)); err != nil {
 		return "", fmt.Errorf("failed to create directories: %w", err)
 	}
 
@@ -105,9 +117,9 @@ func performWrite(ctx context.Context, input WriteToolInput, cwd string, options
 		return "", fmt.Errorf("operation cancelled")
 	}
 
-	if err := ops.WriteFile(ctx, absolutePath, input.Content); err != nil {
+	if err := ops.WriteFile(ctx, name, input.Content); err != nil {
 		return "", fmt.Errorf("failed to write file: %w", err)
 	}
 
-	return fmt.Sprintf("Successfully wrote %d bytes to %s", len(input.Content), absolutePath), nil
+	return fmt.Sprintf("Successfully wrote %d bytes to %s", len(input.Content), displayName), nil
 }

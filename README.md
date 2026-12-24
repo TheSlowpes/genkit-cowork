@@ -53,56 +53,58 @@ editTool  := tools.NewEditTool(g, "/working/dir")
 writeTool := tools.NewWriteTool(g, "/working/dir")
 ```
 
-#### Share a workspace with find, read, and confined Bash
+#### Share a workspace across filesystem tools
 
-Use `ReadOnlyTools` to grant `find` and `read` access to one directory.
-For individual registration, use `NewWorkspaceFindTool` or
-`NewWorkspaceReadTool`. Both accept paths relative to the workspace and
-absolute paths under its guest mount. The mount defaults to `/workspace`.
-`find` returns paths relative to its search directory and reports that
-directory as a guest absolute path. The search directory's `.gitignore` can
-be a relative symlink to another file in the workspace.
-
-`NewBashTool` uses the host shell by default. To try the in-process Go
-interpreter on Linux or macOS, register it separately with the same workspace:
+`FilesystemTools` registers confined `bash`, `find`, `read`, `edit`, and
+`write` against one directory on Linux, macOS, and Windows. Use `ReadOnlyTools`
+for just `find` and `read`. The guest mount defaults to `/workspace`. This
+example configures `/project`:
 
 ```go
-workspace, err := tools.NewWorkspace("/working/dir", tools.WithGuestPath("/project"))
+workspace, err := tools.NewWorkspace(".", tools.WithGuestPath("/project"))
 if err != nil {
     return err
 }
 defer workspace.Close() // Close after the application has stopped using the tools.
-tools.ReadOnlyTools(g, workspace)
-
-operator, err := workspace.NewConfinedBashOperator()
-if err != nil {
-    return err
-}
-bashTool := tools.NewBashTool(g, "",
-    tools.WithCustomBashOperator(operator),
+_, err = tools.FilesystemTools(g, workspace,
     tools.WithCommandPrefix("#!/bin/bash\nset -e\n"),
     tools.WithBeforeSpawnHook(func(spawn tools.BashSpawnContext) tools.BashSpawnContext {
-        spawn.Env = []string{"PROJECT=example"} // The hook starts with an empty environment.
+        spawn.Env = []string{"PROJECT=example"}
         return spawn
     }),
 )
+if err != nil {
+    return err
+}
 ```
 
-If `bash` writes `printf 'hello\n' > notes.txt`, `find` sees `notes.txt`
-immediately and `read` can open it at either `notes.txt` or `/project/notes.txt`.
-A workspace holds the granted directory open. Renaming it or retargeting a host
-symlink used to configure it does not change the grant. Workspace tools reject
-host absolute paths outside the guest mount and paths with `..` components.
-Standalone `NewFindTool` and `NewReadTool` retain their host path behavior.
+Try these calls with the registered tools. They use the same files on disk:
 
-For a Bash-only registration with the default guest mount, use
-`NewConfinedBashOperator(hostDir)` with `WithCustomBashOperator`. Scripts
-start at the guest mount and changes there persist on disk. The shell's
-working directory, variables, functions, and other
-virtual files are fresh on each call. A spawn hook can select an existing
-subdirectory using a host path under the original configured path. The
-interpreter supplies virtual environment defaults and applies the hook's
-explicit values. It cannot run host binaries or use the network.
+1. In `bash`, run `printf 'draft\n' > /project/notes.txt`.
+2. Call `find` with `{"path":"/project","pattern":"*.txt"}` and `read` with `{"path":"/project/notes.txt"}`.
+3. Call `edit` with `{"path":"/project/notes.txt","old_text":"draft","new_text":"final"}` and `write` with `{"path":"status.txt","content":"ready\n"}`.
+4. In `bash`, run `cat notes.txt /project/status.txt` to see `final` and `ready`.
+
+For individual registration, use `NewWorkspaceBashTool`, `NewWorkspaceFindTool`,
+`NewWorkspaceReadTool`, `NewWorkspaceEditTool`, or `NewWorkspaceWriteTool`.
+Each uses the supplied workspace. The file tools accept relative paths and
+guest absolute paths and reject `..` components. `find` returns paths relative
+to its search directory and identifies that directory by its guest path.
+Its `.gitignore` can be a relative symlink to another file in the workspace.
+Retargeting the host symlink used to configure the workspace does not change
+the grant. On Linux and macOS, the grant stays bound to the directory if it
+is renamed. On Windows, the open handle prevents renaming the directory.
+Standalone file tools retain their host path behavior, and `NewBashTool` uses
+the host shell by default. To opt in with `NewBashTool`, create the operator
+with `NewConfinedBashOperator(hostDir)` and pass it with `WithCustomBashOperator`.
+
+Confined Bash scripts start at the guest mount and changes there persist on
+disk. Use Bash syntax and slash-separated guest paths on every platform.
+The working directory, variables, functions, and virtual files are fresh on
+each call. A spawn hook can select an existing subdirectory using a host path
+under the original configured path. The interpreter supplies virtual
+environment defaults and applies the hook's explicit values. It cannot run
+host binaries or use the network.
 
 Only the built-in host operator prepopulates a spawn hook's environment.
 With any custom operator, including a wrapper, the hook starts empty. If
@@ -121,17 +123,16 @@ with `task test:tools`. The command registry includes `bash`, `cat`, `cp`,
 `sed`, `sort`, `tail`, `touch`, `tr`, `uniq`, and `wc`, alongside shell builtins.
 The tests cover the workflows above rather than every flag. The interpreter
 keeps gbash's default policy of denying symlink traversal, including through
-relative links inside the workspace. The disk mount rejects opening special
-files such as named pipes or devices. Grant a directory whose contents and
-nested mounts you trust.
+relative links inside the workspace and directory junctions on Windows. The
+disk mount rejects opening special files such as named pipes or devices.
+Grant a directory whose contents and nested mounts you trust.
 
 The 10 MiB limit on opening regular files for reading does not apply to `touch`.
-Timestamp updates through ordinary `touch` and permission updates through
-`cp --preserve=mode` require a readable file descriptor. Those updates are
-unsupported on entries the process cannot open for reading. The mount copies
-ordinary permission bits only, dropping setuid, setgid, and sticky bits. The
-`chmod` command and ownership changes such as `cp --preserve=ownership` are
-unsupported.
+On Linux and macOS, `touch` and `cp --preserve=mode` require a readable file
+descriptor for metadata updates. Mode copying drops setuid, setgid, and
+sticky bits. On Windows, mode copying uses the read-only attribute and
+timestamp updates on links are unsupported. The `chmod` command and ownership
+changes such as `cp --preserve=ownership` are unsupported.
 
 The candidate uses [gbash v0.0.41](https://github.com/ewhauser/gbash/tree/v0.0.41)
 at `7cc3528b7139d063e1ebc0edb19540c44ed32d40` and takes
@@ -139,12 +140,11 @@ at `7cc3528b7139d063e1ebc0edb19540c44ed32d40` and takes
 as the compatibility reference. This slice uses the upstream Go module as
 published. The candidate runs inside a trusted application process.
 
-Before switching the default, Windows needs a writable disk backend with the
-same directory-handle binding. The file tools need to share guest paths and
-mounts, and execution needs a finite default timeout and a limit that stops
-scripts on output overflow. This candidate honors the caller's context and
-optional timeout. The tool captures
-stdout and stderr together in write order, keeping up to 1 MiB per stream.
+Before switching the default, the workspace needs optional mounts, and
+execution needs a finite default timeout and a limit that stops scripts on
+output overflow. This candidate honors the caller's context and optional
+timeout. The tool captures stdout and stderr together in write order, keeping
+up to 1 MiB per stream.
 The preview marks the output incomplete if either stream exceeds that limit.
 Full confined transcripts are not retained yet.
 
@@ -369,7 +369,7 @@ Each pillar can be adopted independently. Use the full framework or pick individ
 
 | Tool | Constructor | Description |
 |------|------------|-------------|
-| Bash | `NewBashTool(g, cwd, ...opts)` | Host shell by default, with optional confined Bash on Linux and macOS |
+| Bash | `NewBashTool(g, cwd, ...opts)` | Host shell by default, with optional confined Bash on Linux, macOS, and Windows |
 | Find | `NewFindTool(g, cwd, ...opts)` or `NewWorkspaceFindTool(g, workspace)` | Glob-based file discovery with `**`, `.gitignore`, and truncation |
 | Read | `NewReadTool(g, cwd, ...opts)` or `NewWorkspaceReadTool(g, workspace)` | File/image reading with pagination, truncation, auto-resize |
 | Edit | `NewEditTool(g, cwd, ...opts)` | Find-and-replace with exact/fuzzy matching, unified diff |

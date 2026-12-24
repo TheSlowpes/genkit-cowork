@@ -14,7 +14,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build linux || darwin
+//go:build linux || darwin || windows
 
 package tools
 
@@ -25,11 +25,11 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
-	"time"
+	"syscall"
 
 	gbfs "github.com/ewhauser/gbash/fs"
-	"golang.org/x/sys/unix"
 )
 
 // bashWorkspace adapts gbash's mount-relative paths to the directory handle
@@ -52,7 +52,7 @@ func (w bashWorkspace) OpenFile(ctx context.Context, name string, flags int, mod
 		_ = file.Close()
 		return nil, fmt.Errorf("workspace file exceeds the %d-byte read limit", gbfs.DefaultHostMaxFileReadBytes)
 	}
-	return file, nil
+	return bashWorkspaceFile{file: file}, nil
 }
 
 // openFile checks the rooted descriptor for both content access and metadata
@@ -61,13 +61,16 @@ func (w bashWorkspace) openFile(ctx context.Context, name string, flags int, mod
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	rel := bashWorkspacePath(name)
+	rel, err := bashWorkspacePath(name)
+	if err != nil {
+		return nil, nil, err
+	}
 	// Reject special files before open; nonblocking open and fstat also
 	// avoid waiting on a FIFO if an entry changes between the two calls.
 	if info, err := w.root.Stat(rel); err == nil && !info.Mode().IsRegular() && !info.IsDir() {
 		return nil, nil, fs.ErrPermission
 	}
-	file, err := w.root.OpenFile(rel, flags|unix.O_NONBLOCK, mode.Perm())
+	file, err := w.root.OpenFile(rel, flags|bashWorkspaceOpenFlags, mode.Perm())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -77,21 +80,33 @@ func (w bashWorkspace) openFile(ctx context.Context, name string, flags int, mod
 	}
 	if err != nil {
 		_ = file.Close()
-		return nil, nil, err
+		return nil, nil, bashWorkspaceFileError(err)
 	}
 	return file, info, nil
 }
 
 func (w bashWorkspace) Stat(_ context.Context, name string) (fs.FileInfo, error) {
-	return w.root.Stat(bashWorkspacePath(name))
+	rel, err := bashWorkspacePath(name)
+	if err != nil {
+		return nil, err
+	}
+	return w.root.Stat(rel)
 }
 
 func (w bashWorkspace) Lstat(_ context.Context, name string) (fs.FileInfo, error) {
-	return w.root.Lstat(bashWorkspacePath(name))
+	rel, err := bashWorkspacePath(name)
+	if err != nil {
+		return nil, err
+	}
+	return w.root.Lstat(rel)
 }
 
 func (w bashWorkspace) ReadDir(ctx context.Context, name string) ([]fs.DirEntry, error) {
-	dir, err := w.root.OpenRoot(bashWorkspacePath(name))
+	rel, err := bashWorkspacePath(name)
+	if err != nil {
+		return nil, err
+	}
+	dir, err := w.root.OpenRoot(rel)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +118,7 @@ func (w bashWorkspace) ReadDir(ctx context.Context, name string) ([]fs.DirEntry,
 	defer file.Close()
 	names, err := file.Readdirnames(-1)
 	if err != nil {
-		return nil, err
+		return nil, bashWorkspaceFileError(err)
 	}
 	entries := make([]fs.DirEntry, 0, len(names))
 	for _, name := range names {
@@ -125,8 +140,16 @@ func (w bashWorkspace) ReadDir(ctx context.Context, name string) ([]fs.DirEntry,
 }
 
 func (w bashWorkspace) Readlink(_ context.Context, name string) (string, error) {
-	target, err := w.root.Readlink(bashWorkspacePath(name))
+	rel, err := bashWorkspacePath(name)
+	if err != nil {
+		return "", err
+	}
+	target, err := w.root.Readlink(rel)
+	target = filepath.ToSlash(target)
 	if path.IsAbs(target) {
+		return "", fs.ErrPermission
+	}
+	if filepath.VolumeName(target) != "" {
 		return "", fs.ErrPermission
 	}
 	return target, err
@@ -134,7 +157,7 @@ func (w bashWorkspace) Readlink(_ context.Context, name string) (string, error) 
 
 func (w bashWorkspace) Realpath(ctx context.Context, name string) (string, error) {
 	resolved := "/"
-	pending := bashWorkspacePath(name)
+	pending := strings.TrimPrefix(name, "/")
 	links := 0
 	for pending != "" {
 		part, rest, _ := strings.Cut(pending, "/")
@@ -154,16 +177,21 @@ func (w bashWorkspace) Realpath(ctx context.Context, name string) (string, error
 		if err != nil {
 			return "", err
 		}
+		// Windows reports junctions and other unrecognized reparse
+		// points as irregular, including junctions within the grant.
+		if info.Mode()&fs.ModeIrregular != 0 {
+			return "", fs.ErrPermission
+		}
 		if info.Mode()&fs.ModeSymlink == 0 {
 			if pending != "" && !info.IsDir() {
-				return "", unix.ENOTDIR
+				return "", syscall.ENOTDIR
 			}
 			resolved = next
 			continue
 		}
 		links++
 		if links > 8 {
-			return "", unix.ELOOP
+			return "", syscall.ELOOP
 		}
 		target, err := w.Readlink(ctx, next)
 		if err != nil {
@@ -175,87 +203,121 @@ func (w bashWorkspace) Realpath(ctx context.Context, name string) (string, error
 }
 
 func (w bashWorkspace) Symlink(_ context.Context, target, name string) error {
-	if path.IsAbs(target) {
+	if path.IsAbs(filepath.ToSlash(target)) || filepath.VolumeName(target) != "" {
 		return fs.ErrPermission
 	}
-	return w.root.Symlink(target, bashWorkspacePath(name))
+	rel, err := bashWorkspacePath(name)
+	if err != nil {
+		return err
+	}
+	return w.root.Symlink(filepath.FromSlash(target), rel)
 }
 
 func (w bashWorkspace) Link(_ context.Context, oldName, newName string) error {
-	return w.root.Link(bashWorkspacePath(oldName), bashWorkspacePath(newName))
+	oldRel, err := bashWorkspacePath(oldName)
+	if err != nil {
+		return err
+	}
+	newRel, err := bashWorkspacePath(newName)
+	if err != nil {
+		return err
+	}
+	return w.root.Link(oldRel, newRel)
 }
 
 func (w bashWorkspace) Chown(context.Context, string, uint32, uint32, bool) error {
 	return fs.ErrPermission
 }
 
-func (w bashWorkspace) Chmod(ctx context.Context, name string, mode fs.FileMode) error {
-	file, _, err := w.openFile(ctx, name, os.O_RDONLY, 0)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	// Copy ordinary permissions only, even when cp asks to preserve the mode.
-	return file.Chmod(mode.Perm())
-}
-
-func (w bashWorkspace) Chtimes(ctx context.Context, name string, atime, mtime time.Time) error {
-	// Require a readable descriptor so the type check and update apply to
-	// the same file. Do not fall back to updating by path.
-	file, _, err := w.openFile(ctx, name, os.O_RDONLY, 0)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	return unix.Futimes(int(file.Fd()), []unix.Timeval{
-		unix.NsecToTimeval(atime.UnixNano()), unix.NsecToTimeval(mtime.UnixNano()),
-	})
-}
-
-func (w bashWorkspace) Lchtimes(_ context.Context, name string, atime, mtime time.Time) error {
-	base := path.Base(name)
-	if base == "/" || base == "." || base == ".." {
-		return fs.ErrInvalid
-	}
-	parent, err := w.root.OpenFile(bashWorkspacePath(path.Dir(name)), unix.O_DIRECTORY|unix.O_NONBLOCK, 0)
-	if err != nil {
-		return err
-	}
-	defer parent.Close()
-	return unix.UtimesNanoAt(int(parent.Fd()), base, []unix.Timespec{
-		unix.NsecToTimespec(atime.UnixNano()), unix.NsecToTimespec(mtime.UnixNano()),
-	}, unix.AT_SYMLINK_NOFOLLOW)
-}
-
 func (w bashWorkspace) MkdirAll(_ context.Context, name string, mode fs.FileMode) error {
-	return w.root.MkdirAll(bashWorkspacePath(name), mode.Perm())
+	rel, err := bashWorkspacePath(name)
+	if err != nil {
+		return err
+	}
+	return w.root.MkdirAll(rel, mode.Perm())
 }
 
 func (w bashWorkspace) Remove(_ context.Context, name string, recursive bool) error {
-	if recursive {
-		return w.root.RemoveAll(bashWorkspacePath(name))
+	rel, err := bashWorkspacePath(name)
+	if err != nil {
+		return err
 	}
-	return w.root.Remove(bashWorkspacePath(name))
+	if recursive {
+		return w.root.RemoveAll(rel)
+	}
+	return w.root.Remove(rel)
 }
 
 func (w bashWorkspace) Rename(_ context.Context, oldName, newName string) error {
-	return w.root.Rename(bashWorkspacePath(oldName), bashWorkspacePath(newName))
+	oldRel, err := bashWorkspacePath(oldName)
+	if err != nil {
+		return err
+	}
+	newRel, err := bashWorkspacePath(newName)
+	if err != nil {
+		return err
+	}
+	return w.root.Rename(oldRel, newRel)
 }
 
 // The parent mount handles cwd. It calls the child with mount-relative paths.
 func (w bashWorkspace) Getwd() string { return "/" }
 
 func (w bashWorkspace) Chdir(name string) error {
-	if bashWorkspacePath(name) != "." {
+	rel, err := bashWorkspacePath(name)
+	if err != nil || rel != "." {
 		return fs.ErrInvalid
 	}
 	return nil
 }
 
-func bashWorkspacePath(name string) string {
+func bashWorkspacePath(name string) (string, error) {
 	name = strings.TrimPrefix(name, "/")
 	if name == "" {
-		return "."
+		return ".", nil
 	}
-	return name
+	// Backslashes and drive syntax must not let the host interpret a
+	// different path from the one gbash checked. Keep guest slashes in
+	// the name passed to os.Root so path errors use the same spelling.
+	if _, err := filepath.Localize(name); err != nil {
+		return "", fs.ErrInvalid
+	}
+	return name, nil
+}
+
+// os.File errors can contain the full host path even when opened via os.Root.
+// Retain the underlying error and the optional seek support used by gbash.
+type bashWorkspaceFile struct {
+	file *os.File
+}
+
+func (f bashWorkspaceFile) Read(p []byte) (int, error) {
+	n, err := f.file.Read(p)
+	return n, bashWorkspaceFileError(err)
+}
+
+func (f bashWorkspaceFile) Write(p []byte) (int, error) {
+	n, err := f.file.Write(p)
+	return n, bashWorkspaceFileError(err)
+}
+
+func (f bashWorkspaceFile) Seek(offset int64, whence int) (int64, error) {
+	n, err := f.file.Seek(offset, whence)
+	return n, bashWorkspaceFileError(err)
+}
+
+func (f bashWorkspaceFile) Stat() (fs.FileInfo, error) {
+	info, err := f.file.Stat()
+	return info, bashWorkspaceFileError(err)
+}
+
+func (f bashWorkspaceFile) Close() error {
+	return bashWorkspaceFileError(f.file.Close())
+}
+
+func bashWorkspaceFileError(err error) error {
+	if pathErr, ok := err.(*os.PathError); ok {
+		return pathErr.Err
+	}
+	return err
 }

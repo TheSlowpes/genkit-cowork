@@ -18,12 +18,14 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/firebase/genkit/go/ai"
@@ -94,6 +96,35 @@ func ReadOnlyTools(g *genkit.Genkit, workspace *Workspace) []ai.Tool {
 	return []ai.Tool{NewWorkspaceFindTool(g, workspace), NewWorkspaceReadTool(g, workspace)}
 }
 
+// FilesystemTools registers confined bash, find, read, edit, and write
+// against one workspace and returns them in that order. If confined Bash
+// cannot be initialized, no tools are registered.
+func FilesystemTools(g *genkit.Genkit, workspace *Workspace, bashOpts ...BashToolOption) ([]ai.Tool, error) {
+	bash, err := NewWorkspaceBashTool(g, workspace, bashOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return []ai.Tool{
+		bash,
+		NewWorkspaceFindTool(g, workspace),
+		NewWorkspaceReadTool(g, workspace),
+		NewWorkspaceEditTool(g, workspace),
+		NewWorkspaceWriteTool(g, workspace),
+	}, nil
+}
+
+// NewWorkspaceBashTool registers confined Bash starting at the workspace's
+// guest path. Options can configure the command prefix and spawn hook. The
+// workspace's confined operator takes precedence over any custom operator.
+func NewWorkspaceBashTool(g *genkit.Genkit, workspace *Workspace, opts ...BashToolOption) (ai.Tool, error) {
+	operator, err := workspace.NewConfinedBashOperator()
+	if err != nil {
+		return nil, err
+	}
+	opts = slices.Concat(opts, []BashToolOption{WithCustomBashOperator(operator)})
+	return NewBashTool(g, workspace.hostDir, opts...), nil
+}
+
 func (w *Workspace) pathDescription() string {
 	if w == nil || w.root == nil {
 		return ""
@@ -150,7 +181,7 @@ func readWorkspaceFile(ctx context.Context, root *os.Root, name string) ([]byte,
 	}
 	// A Unix FIFO substituted after Stat must not block the open. Check the
 	// descriptor again so we only read a regular file.
-	file, err := root.OpenFile(name, workspaceReadFlags, 0)
+	file, err := root.OpenFile(name, os.O_RDONLY|workspaceNonblocking, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -163,4 +194,66 @@ func readWorkspaceFile(ctx context.Context, root *os.Root, name string) ([]byte,
 		return nil, fmt.Errorf("not a regular file: %w", fs.ErrPermission)
 	}
 	return io.ReadAll(file)
+}
+
+// workspaceFileOperator adapts the shared edit and write logic to paths already
+// resolved by Workspace.resolve.
+type workspaceFileOperator struct {
+	root   *os.Root
+	create bool
+}
+
+func (o workspaceFileOperator) Access(ctx context.Context, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err := o.root.Stat(name)
+	return err
+}
+
+func (o workspaceFileOperator) ReadFile(ctx context.Context, name string) ([]byte, error) {
+	return readWorkspaceFile(ctx, o.root, name)
+}
+
+func (o workspaceFileOperator) MkdirAll(ctx context.Context, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return o.root.MkdirAll(name, os.ModePerm)
+}
+
+func (o workspaceFileOperator) WriteFile(ctx context.Context, name, content string) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	info, err := o.root.Stat(name)
+	if err != nil && !(o.create && errors.Is(err, fs.ErrNotExist)) {
+		return err
+	}
+	if err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("not a regular file: %w", fs.ErrPermission)
+	}
+	flags := os.O_WRONLY | workspaceNonblocking
+	if o.create {
+		flags |= os.O_CREATE
+	}
+	file, err := o.root.OpenFile(name, flags, 0o644)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, file.Close()) }()
+	// Check the open descriptor before truncating. The path may have been
+	// replaced since Stat, and a substituted FIFO must not block OpenFile.
+	info, err = file.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("not a regular file: %w", fs.ErrPermission)
+	}
+	if err := file.Truncate(0); err != nil {
+		return err
+	}
+	_, err = io.WriteString(file, content)
+	return err
 }

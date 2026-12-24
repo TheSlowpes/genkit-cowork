@@ -43,13 +43,6 @@ func TestWorkspaceToolsFindAndReadBashOutput(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			workspace := openTestWorkspace(t, t.TempDir(), tc.options...)
-			operator, err := workspace.NewConfinedBashOperator()
-			if err != nil && strings.HasPrefix(err.Error(), "confined bash is not supported on ") {
-				t.Skip(err)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
 			g := genkit.Init(t.Context())
 			if len(tc.options) == 0 {
 				set := ReadOnlyTools(g, workspace)
@@ -60,7 +53,13 @@ func TestWorkspaceToolsFindAndReadBashOutput(t *testing.T) {
 				NewWorkspaceFindTool(g, workspace)
 				NewWorkspaceReadTool(g, workspace)
 			}
-			NewBashTool(g, "", WithCustomBashOperator(operator))
+			_, err := NewWorkspaceBashTool(g, workspace)
+			if err != nil && strings.HasPrefix(err.Error(), "confined bash is not supported on ") {
+				t.Skip(err)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
 
 			written := runBashTool(t, genkit.LookupTool(g, "bash"), `
 set -e
@@ -87,6 +86,76 @@ printf '%s' "$PWD/notes/result.txt"
 	}
 }
 
+func TestFilesystemToolsShareWorkspace(t *testing.T) {
+	const guestPath = "/project/data"
+	g := genkit.Init(t.Context())
+	workspace := openTestWorkspace(t, t.TempDir(), WithGuestPath(guestPath))
+	set, err := FilesystemTools(g, workspace, WithCommandPrefix("set -e"))
+	if err != nil && strings.HasPrefix(err.Error(), "confined bash is not supported on ") {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantNames := []string{"bash", "find", "read", "edit", "write"}
+	if len(set) != len(wantNames) {
+		t.Fatalf("FilesystemTools registered %d tools, want %d", len(set), len(wantNames))
+	}
+	for i, name := range wantNames {
+		if set[i].Name() != name || genkit.LookupTool(g, name) == nil {
+			t.Fatalf("FilesystemTools tool %d = %q, want registered %q", i, set[i].Name(), name)
+		}
+	}
+
+	bash := genkit.LookupTool(g, "bash")
+	created := runBashTool(t, bash, `printf 'draft\n' > from-bash.txt; printf '%s' "$PWD/from-bash.txt"`)
+	if created.ExitCode != 0 || created.Content != guestPath+"/from-bash.txt" {
+		t.Fatalf("bash = %+v, want guest path and exit 0", created)
+	}
+	assertFindResult(t, genkit.LookupTool(g, "find"), FindToolInput{Path: guestPath}, guestPath, []string{"from-bash.txt"})
+	if out, err := genkit.LookupTool(g, "read").RunRaw(t.Context(), ReadToolInput{Path: created.Content}); err != nil || out != "1: draft\n2: " {
+		t.Fatalf("read = %q, %v; want draft", out, err)
+	}
+
+	edit := genkit.LookupTool(g, "edit")
+	if _, err := edit.RunRaw(t.Context(), EditToolInput{Path: created.Content, OldText: "draft", NewText: "final"}); err != nil {
+		t.Fatal(err)
+	}
+	write := genkit.LookupTool(g, "write")
+	if out, err := write.RunRaw(t.Context(), WriteToolInput{Path: "notes/from-write.txt", Content: "new\n"}); err != nil ||
+		out != "Successfully wrote 4 bytes to "+guestPath+"/notes/from-write.txt" {
+		t.Fatalf("write = %q, %v; want guest path and byte count", out, err)
+	}
+	got := runBashTool(t, bash, `cat from-bash.txt /project/data/notes/from-write.txt`)
+	if got.ExitCode != 0 || strings.TrimSpace(got.Content) != "final\nnew" {
+		t.Fatalf("bash = %+v, want edit and write contents", got)
+	}
+
+	other := genkit.Init(t.Context())
+	if _, err := FilesystemTools(other, openTestWorkspace(t, t.TempDir(), WithGuestPath(guestPath))); err != nil {
+		t.Fatal(err)
+	}
+	got = runBashTool(t, genkit.LookupTool(other, "bash"), `cat from-bash.txt`)
+	if got.ExitCode == 0 {
+		t.Fatal("bash read a file from another workspace")
+	}
+	if _, err := genkit.LookupTool(other, "read").RunRaw(t.Context(), ReadToolInput{Path: created.Content}); err == nil {
+		t.Fatal("read opened a file from another workspace")
+	}
+}
+
+func TestFilesystemToolsDoesNotRegisterWithoutWorkspace(t *testing.T) {
+	g := genkit.Init(t.Context())
+	if set, err := FilesystemTools(g, nil); err == nil || len(set) != 0 {
+		t.Fatalf("FilesystemTools with no workspace = %v, %v; want no tools and an error", set, err)
+	}
+	for _, name := range []string{"bash", "find", "read", "edit", "write"} {
+		if genkit.LookupTool(g, name) != nil {
+			t.Errorf("%q was registered without a workspace", name)
+		}
+	}
+}
+
 func TestWorkspaceToolsRestrictPaths(t *testing.T) {
 	parent := t.TempDir()
 	hostDir := filepath.Join(parent, "grant")
@@ -106,9 +175,21 @@ func TestWorkspaceToolsRestrictPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := genkit.Init(t.Context())
-	ReadOnlyTools(g, openTestWorkspace(t, hostDir, WithGuestPath("/grant")))
+	workspace := openTestWorkspace(t, hostDir, WithGuestPath("/grant"))
+	ReadOnlyTools(g, workspace)
+	edit := NewWorkspaceEditTool(g, workspace)
+	write := NewWorkspaceWriteTool(g, workspace)
 	find, read := genkit.LookupTool(g, "find"), genkit.LookupTool(g, "read")
 
+	assertCannotChange := func(t *testing.T, name string) {
+		t.Helper()
+		if _, err := edit.RunRaw(t.Context(), EditToolInput{Path: name, OldText: "fixture", NewText: "changed"}); err == nil {
+			t.Errorf("workspace edit accepted %q", name)
+		}
+		if _, err := write.RunRaw(t.Context(), WriteToolInput{Path: name, Content: "changed"}); err == nil {
+			t.Errorf("workspace write accepted %q", name)
+		}
+	}
 	for _, name := range []string{outside, "/workspace", "/grant-other", "../other", "/grant/../other", `C:\other`} {
 		if _, err := find.RunRaw(t.Context(), FindToolInput{Path: name}); err == nil {
 			t.Errorf("workspace find accepted %q", name)
@@ -118,6 +199,7 @@ func TestWorkspaceToolsRestrictPaths(t *testing.T) {
 		if _, err := read.RunRaw(t.Context(), ReadToolInput{Path: name}); err == nil {
 			t.Errorf("workspace read accepted %q", name)
 		}
+		assertCannotChange(t, name)
 	}
 	assertFindResult(t, find, FindToolInput{Path: "/grant", Pattern: "*.txt"}, "/grant", []string{"visible.txt"})
 	if out, err := read.RunRaw(t.Context(), ReadToolInput{Path: "/grant/visible.txt"}); err != nil || out != "1: fixture" {
@@ -143,8 +225,16 @@ func TestWorkspaceToolsRestrictPaths(t *testing.T) {
 		if _, err := read.RunRaw(t.Context(), ReadToolInput{Path: "link/outside.txt"}); err == nil {
 			t.Error("workspace read accepted an outside directory link")
 		}
+		assertCannotChange(t, "link/outside.txt")
+		assertCannotChange(t, "link/new/note.txt")
+		if _, err := os.Stat(filepath.Join(outside, "new")); !os.IsNotExist(err) {
+			t.Errorf("outside directory after denied writes: %v, want not exist", err)
+		}
 		assertFindResult(t, find, FindToolInput{}, "/grant", []string{".gitignore", "visible.txt"})
 	})
+	if got, err := os.ReadFile(outsideFile); err != nil || string(got) != "fixture" {
+		t.Fatalf("outside file = %q, %v; want original contents", got, err)
+	}
 }
 
 func TestWorkspaceFindReadsLinkedGitignore(t *testing.T) {

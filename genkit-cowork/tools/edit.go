@@ -96,27 +96,36 @@ func NewEditTool(g *genkit.Genkit, cwd string, opts ...EditToolOption) ai.Tool {
 		opt(&options)
 	}
 
-	description := "Edit a file by replacing exact text. The oldText must match exactly (including whitespace). Use this for precise, surgical edits."
+	return defineEditTool(g, "", func(ctx *ai.ToolContext, input EditToolInput) (EditToolOutput, error) {
+		return performEdit(ctx, input, cwd, &options)
+	})
+}
 
-	return genkit.DefineTool(
-		g,
-		"edit",
-		description,
-		func(ctx *ai.ToolContext, input EditToolInput) (EditToolOutput, error) {
-			return performEdit(ctx, input, cwd, &options)
-		},
-	)
+// NewWorkspaceEditTool registers the edit tool for an existing file in the
+// workspace. It accepts relative paths and absolute paths under the guest mount.
+func NewWorkspaceEditTool(g *genkit.Genkit, workspace *Workspace) ai.Tool {
+	return defineEditTool(g, workspace.pathDescription(), func(ctx *ai.ToolContext, input EditToolInput) (EditToolOutput, error) {
+		name, err := workspace.resolve(input.Path)
+		if err != nil {
+			return EditToolOutput{}, fmt.Errorf("cannot access file: %w", err)
+		}
+		return editFile(ctx, input, name, workspaceFileOperator{root: workspace.root})
+	})
+}
+
+func defineEditTool(g *genkit.Genkit, pathDescription string, handler func(*ai.ToolContext, EditToolInput) (EditToolOutput, error)) ai.Tool {
+	description := "Edit a file by replacing exact text. The oldText must match exactly (including whitespace). Use this for precise, surgical edits."
+	return genkit.DefineTool(g, "edit", description+pathDescription, handler)
 }
 
 // performEdit contains the core logic for the edit tool, separated from the
 // Genkit registration for testability.
 func performEdit(ctx context.Context, input EditToolInput, cwd string, options *editToolOptions) (EditToolOutput, error) {
-	ops := options.operator
+	return editFile(ctx, input, resolveToCwd(input.Path, cwd), options.operator)
+}
 
-	// Resolve path relative to cwd
-	absolutePath := resolveToCwd(input.Path, cwd)
-
-	if err := ops.Access(ctx, absolutePath); err != nil {
+func editFile(ctx context.Context, input EditToolInput, name string, ops EditOperator) (EditToolOutput, error) {
+	if err := ops.Access(ctx, name); err != nil {
 		return EditToolOutput{}, fmt.Errorf("cannot access file: %w", err)
 	}
 
@@ -124,7 +133,7 @@ func performEdit(ctx context.Context, input EditToolInput, cwd string, options *
 		return EditToolOutput{}, fmt.Errorf("operation cancelled")
 	}
 
-	buffer, err := ops.ReadFile(ctx, absolutePath)
+	buffer, err := ops.ReadFile(ctx, name)
 	if err != nil {
 		return EditToolOutput{}, fmt.Errorf("failed to read file: %w", err)
 	}
@@ -174,7 +183,7 @@ func performEdit(ctx context.Context, input EditToolInput, cwd string, options *
 	}
 
 	finalContent := bom + restoreLineEndings(newContent, originalEnding)
-	if err := ops.WriteFile(ctx, absolutePath, finalContent); err != nil {
+	if err := ops.WriteFile(ctx, name, finalContent); err != nil {
 		return EditToolOutput{}, fmt.Errorf("failed to write file: %w", err)
 	}
 
