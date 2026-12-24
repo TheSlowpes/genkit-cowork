@@ -396,6 +396,7 @@ call iterations and all tools the host permits. The TUI also allows the Pro
 model shown above. `maxTurns` must be a positive integer. `READ_ONLY=1` limits
 selection to `find` and `read`, even if other tools are registered. Use `tools: []`
 to disable all chat tools. Unknown keys and forbidden selections stop startup.
+If the model requests a forbidden tool, no tool in that response runs.
 The file cannot register tools, grant filesystem access or configure credentials.
 
 Other hosts can import `github.com/TheSlowpes/genkit-cowork/genkit-cowork/workspace`

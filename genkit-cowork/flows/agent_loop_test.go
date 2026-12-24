@@ -18,6 +18,7 @@ package flows
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -128,6 +129,64 @@ func toolCallResponse(calls ...ai.ToolRequest) *ai.ModelResponse {
 }
 
 // --- Phase 1: Core Agent Loop Tests ---
+
+func TestAgentLoopToolPolicyJSON(t *testing.T) {
+	ctx := t.Context()
+	g := newGenkitInstance(ctx)
+	mockDefineModel(g, "json", func(context.Context, *ai.ModelRequest, ai.ModelStreamCallback) (*ai.ModelResponse, error) {
+		return textResponse("ok"), nil
+	})
+	loop := NewAgentLoop(g)
+	for _, tools := range [][]string{nil, {}} {
+		data, err := json.Marshal(AgentLoopInput{
+			SessionID: "json",
+			Messages:  []*ai.Message{ai.NewUserTextMessage("Hi")},
+			Config:    AgentLoopConfig{Model: "test/json", Tools: tools},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got AgentLoopInput
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatal(err)
+		}
+		if (got.Config.Tools == nil) != (tools == nil) || len(got.Config.Tools) != 0 {
+			t.Errorf("round trip tools = %#v, want %#v", got.Config.Tools, tools)
+		}
+		if _, err := loop.RunJSON(ctx, data, nil); err != nil {
+			t.Errorf("RunJSON with tools %#v: %v", tools, err)
+		}
+	}
+}
+
+func TestAgentLoopRejectsMixedToolRequestsBeforeExecution(t *testing.T) {
+	ctx := t.Context()
+	g := newGenkitInstance(ctx)
+	var calls atomic.Int32
+	for _, name := range []string{"write", "delete"} {
+		genkit.DefineTool(g, name, name, func(*ai.ToolContext, string) (string, error) {
+			calls.Add(1)
+			return "ok", nil
+		})
+	}
+	mockDefineModel(g, "mixed", func(context.Context, *ai.ModelRequest, ai.ModelStreamCallback) (*ai.ModelResponse, error) {
+		return toolCallResponse(
+			ai.ToolRequest{Name: "delete", Input: "file", Ref: "1"},
+			ai.ToolRequest{Name: "write", Input: "file", Ref: "2"},
+		), nil
+	})
+	_, err := NewAgentLoop(g).Run(ctx, &AgentLoopInput{
+		SessionID: "mixed",
+		Messages:  []*ai.Message{ai.NewUserTextMessage("Update file")},
+		Config:    AgentLoopConfig{Model: "test/mixed", Tools: []string{"write"}},
+	})
+	if err == nil || !strings.Contains(err.Error(), `tool "delete" is not permitted`) {
+		t.Errorf("want policy error for delete, got %v", err)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Errorf("executed %d tools, want 0", got)
+	}
+}
 
 func TestAgentLoop_SingleTurnNoTools(t *testing.T) {
 	ctx := context.Background()

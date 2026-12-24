@@ -19,11 +19,13 @@ package flows
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/core"
 	"github.com/firebase/genkit/go/genkit"
+	"github.com/invopop/jsonschema"
 )
 
 const defaultCoworkMaxTurns = 50
@@ -33,9 +35,15 @@ type AgentLoopConfig struct {
 	Model string `json:"model,omitempty"`
 	// Tools lists the tools to advertise and permit. An explicit empty slice
 	// denies all calls. Nil leaves tool policy to Genkit and host middleware.
-	Tools        []string    `json:"tools,omitempty"`
+	Tools        []string    `json:"tools,omitzero"`
 	SystemPrompt ai.PromptFn `json:"-"`
 	MaxTurns     int         `json:"maxTurns,omitempty"`
+}
+
+// JSONSchemaExtend keeps tools optional because the schema reflector only
+// recognizes omitempty, which would drop an explicit deny-all list.
+func (AgentLoopConfig) JSONSchemaExtend(schema *jsonschema.Schema) {
+	schema.Required = slices.DeleteFunc(schema.Required, func(name string) bool { return name == "tools" })
 }
 
 type agentLoopOptions struct {

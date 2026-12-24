@@ -122,6 +122,7 @@ func TestChatSettings(t *testing.T) {
 					for _, tool := range req.Tools {
 						names = append(names, tool.Name)
 					}
+					slices.Sort(names)
 					if model != tc.model || !slices.Equal(names, tc.tools) {
 						t.Errorf("got %s %v, want %s %v", model, names, tc.model, tc.tools)
 					}

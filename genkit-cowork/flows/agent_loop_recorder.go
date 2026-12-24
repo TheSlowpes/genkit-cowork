@@ -118,6 +118,16 @@ func (r *agentLoopRecorder) wrapModel(ctx context.Context, params *ai.ModelParam
 		})
 	}
 
+	// Genkit runs sibling requests concurrently and drops their results on
+	// error. Check the whole response before any tool can change state.
+	if err == nil && r.config.Tools != nil {
+		for _, request := range response.ToolRequests() {
+			if err = r.checkTool(request.Name); err != nil {
+				break
+			}
+		}
+	}
+
 	record := agentLoopModelRecord{
 		StartedAt: startedAt,
 		EndedAt:   startedAt.Add(duration),
@@ -139,6 +149,13 @@ func (r *agentLoopRecorder) wrapModel(ctx context.Context, params *ai.ModelParam
 	return response, err
 }
 
+func (r *agentLoopRecorder) checkTool(name string) error {
+	if allowed := r.config.Tools; allowed != nil && !slices.Contains(allowed, name) {
+		return fmt.Errorf("tool %q is not permitted by the agent configuration", name)
+	}
+	return nil
+}
+
 func (r *agentLoopRecorder) wrapTool(ctx context.Context, params *ai.ToolParams, next ai.ToolNext) (*ai.MultipartToolResponse, error) {
 	toolName := ""
 	var toolInput any
@@ -152,8 +169,8 @@ func (r *agentLoopRecorder) wrapTool(ctx context.Context, params *ai.ToolParams,
 		toolName = params.Tool.Name()
 	}
 	// Genkit can resolve registered tools even when absent from the model request.
-	if allowed := r.config.Tools; allowed != nil && !slices.Contains(allowed, toolName) {
-		return nil, fmt.Errorf("tool %q is not permitted by the agent configuration", toolName)
+	if err := r.checkTool(toolName); err != nil {
+		return nil, err
 	}
 
 	startEvent, _ := emitIfBus(r.bus, ctx, ToolExecutionStart, ToolExecutionContext{
