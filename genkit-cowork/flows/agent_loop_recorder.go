@@ -18,6 +18,8 @@ package flows
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -66,6 +68,17 @@ func (r *agentLoopRecorder) wrapGenerate(ctx context.Context, params *ai.Generat
 	turnNumber := 0
 	var messages []*ai.Message
 	if params != nil {
+		// Genkit dispatches restarts concurrently before the first model call.
+		if params.Iteration == 0 && params.Options != nil && params.Options.Resume != nil {
+			for _, part := range params.Options.Resume.Restart {
+				if part == nil || part.ToolRequest == nil {
+					return nil, fmt.Errorf("restart batch: expected a tool request")
+				}
+				if err := r.checkTool(part.ToolRequest.Name); err != nil {
+					return nil, fmt.Errorf("restart batch: %w", err)
+				}
+			}
+		}
 		turnNumber = params.Iteration + 1
 		if params.Request != nil {
 			messages = params.Request.Messages
@@ -103,6 +116,22 @@ func (r *agentLoopRecorder) wrapModel(ctx context.Context, params *ai.ModelParam
 	if response != nil && response.Request == nil && params != nil {
 		response.Request = params.Request
 	}
+	// Genkit dispatches siblings concurrently and drops earlier turns on error.
+	// Replace the entire denied batch before publishing any model claims.
+	if err == nil && response != nil && response.Message != nil && r.config.Tools != nil {
+		for _, request := range response.ToolRequests() {
+			if r.checkTool(request.Name) != nil {
+				response = &ai.ModelResponse{
+					Request:      response.Request,
+					Usage:        response.Usage,
+					FinishReason: ai.FinishReasonStop,
+					Message: ai.NewModelTextMessage(
+						"No tools ran in this turn because the agent configuration forbids a requested tool."),
+				}
+				break
+			}
+		}
+	}
 	if response != nil && response.Message != nil {
 		emitIfBus(r.bus, ctx, MessageStart, MessageContext{
 			SessionID: r.sessionID,
@@ -137,6 +166,13 @@ func (r *agentLoopRecorder) wrapModel(ctx context.Context, params *ai.ModelParam
 	return response, err
 }
 
+func (r *agentLoopRecorder) checkTool(name string) error {
+	if allowed := r.config.Tools; allowed != nil && !slices.Contains(allowed, name) {
+		return fmt.Errorf("tool %q is not permitted by the agent configuration", name)
+	}
+	return nil
+}
+
 func (r *agentLoopRecorder) wrapTool(ctx context.Context, params *ai.ToolParams, next ai.ToolNext) (*ai.MultipartToolResponse, error) {
 	toolName := ""
 	var toolInput any
@@ -148,6 +184,10 @@ func (r *agentLoopRecorder) wrapTool(ctx context.Context, params *ai.ToolParams,
 	}
 	if toolName == "" && params != nil && params.Tool != nil {
 		toolName = params.Tool.Name()
+	}
+	// Genkit can resolve registered tools even when absent from the model request.
+	if err := r.checkTool(toolName); err != nil {
+		return nil, err
 	}
 
 	startEvent, _ := emitIfBus(r.bus, ctx, ToolExecutionStart, ToolExecutionContext{

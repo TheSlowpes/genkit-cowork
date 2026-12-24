@@ -41,7 +41,7 @@ func TestSelectedRole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prompt, err := chatPrompt(dir, true)
+	def, err := chatDefinition(dir, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,9 +63,11 @@ func TestSelectedRole(t *testing.T) {
 		memory.WithTenantID(tenantID),
 		memory.WithCustomSessionOperator(memory.NewFileSessionOperator(t.TempDir(), tenantID)),
 	)
-	flow := flows.NewHandleMessageFlow(g, store,
-		flows.WithCustomAgentConfig(flows.AgentLoopConfig{Model: "test/reviewer", SystemPrompt: prompt}),
-	)
+	cfg, err := def.ChatConfig(g, flows.AgentLoopConfig{Model: "test/reviewer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	flow := flows.NewHandleMessageFlow(g, store, flows.WithCustomAgentConfig(cfg))
 	_, err = flow.Run(ctx, &flows.HandleMessageInput{
 		SessionID: sessionID,
 		TenantID:  tenantID,
@@ -91,7 +93,7 @@ func TestChatPromptSelection(t *testing.T) {
 	path := filepath.Join(dir, "instructions.md")
 	checkError := func() {
 		t.Helper()
-		if _, err := chatPrompt(dir, false); err == nil || !strings.Contains(err.Error(), path) {
+		if _, err := chatDefinition(dir, false); err == nil || !strings.Contains(err.Error(), path) {
 			t.Fatalf("want startup error naming %s, got %v", path, err)
 		}
 	}
@@ -114,13 +116,12 @@ func TestChatPromptSelection(t *testing.T) {
 		true:  "find and read tools only",
 		false: "bash, find, read, edit, write, and memory search tools",
 	} {
-		prompt, err := chatPrompt("", readOnly)
+		def, err := chatDefinition("", readOnly)
 		if err != nil {
 			t.Fatal(err)
 		}
-		text, err := prompt(t.Context(), nil)
-		if err != nil || !strings.Contains(text, want) || strings.Contains(text, "Ambient role") {
-			t.Errorf("readOnly=%t: got %q, %v", readOnly, text, err)
+		if !strings.Contains(def.Instructions, want) || strings.Contains(def.Instructions, "Ambient role") {
+			t.Errorf("readOnly=%t: got %q", readOnly, def.Instructions)
 		}
 	}
 }
