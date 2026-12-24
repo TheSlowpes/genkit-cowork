@@ -44,6 +44,7 @@ type bashToolOptions struct {
 	operator      BashOperator
 	commandPrefix string
 	beforeSpawn   BashSpawnHook
+	builtInHost   bool
 }
 
 // BashToolOption configures a BashTool via functional options.
@@ -56,7 +57,7 @@ type BashOperator interface {
 }
 
 // BashSpawnContext carries the command, working directory, and environment
-// that will be used to spawn a process.
+// that will be passed to the BashOperator.
 type BashSpawnContext struct {
 	Cmd string
 	Cwd string
@@ -68,9 +69,12 @@ type BashSpawnContext struct {
 type BashSpawnHook func(BashSpawnContext) BashSpawnContext
 
 // WithCustomBashOperator injects a custom BashOperator implementation.
+// Custom operators receive no implicit host environment or host transcript
+// files, including when they wrap another operator.
 func WithCustomBashOperator(operator BashOperator) BashToolOption {
 	return func(opts *bashToolOptions) {
 		opts.operator = operator
+		opts.builtInHost = false
 	}
 }
 
@@ -82,15 +86,19 @@ func WithCommandPrefix(prefix string) BashToolOption {
 	}
 }
 
-// WithBeforeSpawnHook registers a hook to modify the spawn context
-// (command, cwd, env) before execution.
+// WithBeforeSpawnHook registers a hook to modify the spawn context after
+// applying the command prefix. Only the built-in host operator seeds the hook
+// with the host shell environment. For a custom operator, supply any needed
+// environment values explicitly in the hook.
 func WithBeforeSpawnHook(hook BashSpawnHook) BashToolOption {
 	return func(opts *bashToolOptions) {
 		opts.beforeSpawn = hook
 	}
 }
 
-// WithCustomEnv overrides the process environment used for command execution.
+// WithCustomEnv supplies NAME=value entries to a BashOperator. The host
+// operator uses them as the process environment; the confined operator uses
+// them as overrides to its virtual environment.
 func WithCustomEnv(env []string) ExecOption {
 	return func(opts *execOptions) {
 		opts.Env = env
@@ -105,8 +113,9 @@ type BashToolInput struct {
 
 // BashToolOutput is the structured result of a bash tool invocation.
 type BashToolOutput struct {
-	Content        string `json:"content"`
-	ExitCode       int    `json:"exitCode"`
+	Content  string `json:"content"`
+	ExitCode int    `json:"exitCode"`
+	// FullOutputPath is the host transcript path, when retained by the built-in operator.
 	FullOutputPath string `json:"fullOutputPath,omitempty"`
 }
 
@@ -171,7 +180,8 @@ func shellCommand() (string, string) {
 // The cwd parameter sets the working directory for command execution.
 func NewBashTool(g *genkit.Genkit, cwd string, opts ...BashToolOption) ai.Tool {
 	options := bashToolOptions{
-		operator: &defaultBashOperator{},
+		operator:    &defaultBashOperator{},
+		builtInHost: true,
 	}
 	for _, opt := range opts {
 		opt(&options)
@@ -179,18 +189,25 @@ func NewBashTool(g *genkit.Genkit, cwd string, opts ...BashToolOption) ai.Tool {
 
 	description := fmt.Sprintf(
 		"Execute a bash command in the current working directory. Returns stdout and stderr. "+
-			"Output is truncated to last %d lines or %s (whichever is hit first). "+
-			"If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.",
+			"Output is truncated to last %d lines or %s (whichever is hit first). ",
 		DefaultMaxLines, FormatSize(DefaultMaxBytes),
 	)
+	if options.builtInHost {
+		description += "If truncated, full output is saved to a temp file. "
+	} else if operator, ok := options.operator.(interface{ bashToolDescription() string }); ok {
+		description += operator.bashToolDescription()
+	}
+	description += "Optionally provide a timeout in seconds."
 
 	return genkit.DefineTool(
 		g,
 		"bash",
 		description,
 		func(ctx *ai.ToolContext, input BashToolInput) (BashToolOutput, error) {
-			if _, err := os.Stat(cwd); os.IsNotExist(err) {
-				return BashToolOutput{}, fmt.Errorf("working directory does not exist: %s", cwd)
+			if options.builtInHost {
+				if _, err := os.Stat(cwd); os.IsNotExist(err) {
+					return BashToolOutput{}, fmt.Errorf("working directory does not exist: %s", cwd)
+				}
 			}
 
 			cmd := input.Command
@@ -202,20 +219,22 @@ func NewBashTool(g *genkit.Genkit, cwd string, opts ...BashToolOption) ai.Tool {
 			var execOpts []ExecOption
 
 			if options.beforeSpawn != nil {
-				spawnContext := resolveSpawnContext(cmd, execCwd, &options.beforeSpawn)
+				spawnContext := BashSpawnContext{Cmd: cmd, Cwd: execCwd}
+				if options.builtInHost {
+					spawnContext.Env = utils.GetShellEnv()
+				}
+				spawnContext = options.beforeSpawn(spawnContext)
 				cmd = spawnContext.Cmd
 				execCwd = spawnContext.Cwd
 				if len(spawnContext.Env) > 0 {
-					execOpts = append(execOpts, func(o *execOptions) {
-						o.Env = spawnContext.Env
-					})
+					execOpts = append(execOpts, WithCustomEnv(spawnContext.Env))
 				}
 			}
 
 			output, exitCode, execErr := options.operator.Exec(ctx, cmd, execCwd, input.Timeout, execOpts...)
 
 			// Process the output through truncation.
-			result := processBashOutput(output, exitCode)
+			result := processBashOutput(output, exitCode, options.builtInHost)
 			if execErr != nil {
 				return result, fmt.Errorf("command failed: %w", execErr)
 			}
@@ -225,10 +244,9 @@ func NewBashTool(g *genkit.Genkit, cwd string, opts ...BashToolOption) ai.Tool {
 }
 
 // processBashOutput applies tail truncation to command output. When
-// the output exceeds the truncation threshold, the full output is saved
-// to a temp file and the returned content contains only the tail with
-// an actionable notice pointing to the full output.
-func processBashOutput(output string, exitCode int) BashToolOutput {
+// retention is enabled, it saves the full output to a temp file and adds
+// the path to the truncation notice.
+func processBashOutput(output string, exitCode int, retainFullOutput bool) BashToolOutput {
 	if output == "" {
 		content := "(no output)"
 		if exitCode != 0 {
@@ -242,10 +260,11 @@ func processBashOutput(output string, exitCode int) BashToolOutput {
 	var fullOutputPath string
 
 	if truncation.Truncated {
-		// Save full output to a temp file.
-		tempPath, saveErr := saveTempOutput(output)
-		if saveErr == nil {
-			fullOutputPath = tempPath
+		if retainFullOutput {
+			tempPath, saveErr := saveTempOutput(output)
+			if saveErr == nil {
+				fullOutputPath = tempPath
+			}
 		}
 
 		// Build actionable truncation notice.
@@ -326,16 +345,4 @@ func lastLineOf(s string) string {
 		}
 	}
 	return s
-}
-
-func resolveSpawnContext(cmd, cwd string, spawnHook *BashSpawnHook) BashSpawnContext {
-	baseContext := BashSpawnContext{
-		Cmd: cmd,
-		Cwd: cwd,
-		Env: utils.GetShellEnv(),
-	}
-	if spawnHook != nil {
-		return (*spawnHook)(baseContext)
-	}
-	return baseContext
 }

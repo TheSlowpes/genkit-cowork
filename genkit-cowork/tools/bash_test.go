@@ -16,10 +16,19 @@
 
 package tools
 
-import "testing"
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/firebase/genkit/go/ai"
+	"github.com/firebase/genkit/go/genkit"
+)
 
 func TestProcessBashOutput_NoOutput(t *testing.T) {
-	out := processBashOutput("", 0)
+	out := processBashOutput("", 0, true)
 	if out.Content != "(no output)" {
 		t.Fatalf("processBashOutput().Content = %q, want %q", out.Content, "(no output)")
 	}
@@ -33,22 +42,69 @@ func TestProcessBashOutput_Truncates(t *testing.T) {
 		}
 		long += "line"
 	}
-	out := processBashOutput(long, 0)
+	out := processBashOutput(long, 0, true)
 	if out.FullOutputPath == "" {
 		t.Fatal("processBashOutput().FullOutputPath is empty, want temp file path")
 	}
+	t.Cleanup(func() { _ = os.Remove(out.FullOutputPath) })
 	if out.Content == long {
 		t.Fatal("processBashOutput().Content was not truncated")
 	}
 }
 
-func TestResolveSpawnContext_Hook(t *testing.T) {
-	hook := BashSpawnHook(func(in BashSpawnContext) BashSpawnContext {
-		in.Cmd = "echo changed"
-		return in
-	})
-	got := resolveSpawnContext("echo test", "/tmp", &hook)
-	if got.Cmd != "echo changed" {
-		t.Fatalf("resolveSpawnContext().Cmd = %q, want %q", got.Cmd, "echo changed")
+func TestBashHostSpawnHook(t *testing.T) {
+	t.Setenv("COWORK_TEST_HOST_ENV", "host")
+	tool := NewBashTool(genkit.Init(t.Context()), t.TempDir(),
+		WithBeforeSpawnHook(func(in BashSpawnContext) BashSpawnContext {
+			if !strings.Contains(strings.Join(in.Env, "\n"), "COWORK_TEST_HOST_ENV=host") {
+				t.Error("host Bash hook did not receive the host environment")
+			}
+			in.Cmd = "echo changed"
+			return in
+		}),
+	)
+	out := runBashTool(t, tool, "echo test")
+	if out.ExitCode != 0 || strings.TrimSpace(out.Content) != "changed" {
+		t.Fatalf("host Bash hook output = %+v, want changed", out)
 	}
+}
+
+func TestBashHostRetainsFullOutput(t *testing.T) {
+	workspace := t.TempDir()
+	full := strings.Repeat("line\n", DefaultMaxLines+1)
+	if err := os.WriteFile(filepath.Join(workspace, "output.txt"), []byte(full), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := "cat output.txt"
+	shell, _ := shellCommand()
+	if shell == "cmd" {
+		cmd = "type output.txt"
+	}
+	tool := NewBashTool(genkit.Init(t.Context()), workspace)
+	out := runBashTool(t, tool, cmd)
+	if out.ExitCode != 0 || out.FullOutputPath == "" || !strings.Contains(out.Content, out.FullOutputPath) {
+		t.Fatalf("host output: exit=%d, transcript=%q; want a successful run with transcript", out.ExitCode, out.FullOutputPath)
+	}
+	t.Cleanup(func() { _ = os.Remove(out.FullOutputPath) })
+	data, err := os.ReadFile(out.FullOutputPath)
+	if err != nil || string(data) != full {
+		t.Fatalf("host transcript: %d bytes, err=%v; want %d bytes and no error", len(data), err, len(full))
+	}
+}
+
+func runBashTool(t *testing.T, tool ai.Tool, command string) BashToolOutput {
+	t.Helper()
+	result, err := tool.RunRaw(t.Context(), BashToolInput{Command: command})
+	if err != nil {
+		t.Fatalf("run Bash %q: %v", command, err)
+	}
+	raw, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output BashToolOutput
+	if err := json.Unmarshal(raw, &output); err != nil {
+		t.Fatal(err)
+	}
+	return output
 }

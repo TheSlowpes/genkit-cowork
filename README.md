@@ -53,6 +53,81 @@ editTool  := tools.NewEditTool(g, "/working/dir")
 writeTool := tools.NewWriteTool(g, "/working/dir")
 ```
 
+#### Try confined Bash on Linux or macOS
+
+`NewBashTool` uses the host shell by default. To try the in-process Go
+interpreter, grant it a disk directory and register it explicitly:
+
+```go
+workspace := "/working/dir"
+operator, err := tools.NewConfinedBashOperator(workspace)
+if err != nil {
+    return err
+}
+bashTool := tools.NewBashTool(g, workspace,
+    tools.WithCustomBashOperator(operator),
+    tools.WithCommandPrefix("#!/bin/bash\nset -e\n"),
+    tools.WithBeforeSpawnHook(func(spawn tools.BashSpawnContext) tools.BashSpawnContext {
+        spawn.Env = []string{"PROJECT=example"} // The hook starts with an empty environment.
+        return spawn
+    }),
+)
+```
+
+Scripts start at `/workspace` and changes there persist on disk.
+`NewConfinedBashOperator` holds the granted directory open for the lifetime of
+the operator. Renaming it or retargeting a host symlink used to configure it
+does not change the grant. Create a new operator to grant a different
+directory. The shell's working directory, variables, functions, and other
+virtual files are fresh on each call. A spawn hook can select an existing
+subdirectory using a host path under the original configured path. The
+interpreter supplies virtual environment defaults and applies the hook's
+explicit values. It cannot run host binaries or use the network.
+
+Only the built-in host operator prepopulates a spawn hook's environment.
+With any custom operator, including a wrapper, the hook starts empty. If
+your custom host operator's hook relied on inherited values, set the values
+it needs explicitly in `spawn.Env`, as in the example above.
+
+Only the built-in host operator saves truncated output to a host temp file.
+Custom operators, including wrappers, return a tail preview with
+`fullOutputPath` omitted. Custom operators that previously relied on that
+host temp file now need to manage any transcript retention themselves.
+
+The compatibility tests cover `set -e`, aliases with `shopt -s expand_aliases`,
+and the workflow suggested by `read`, `sed -n '2p' file | head -c 80`. Run them
+with `task test:tools`. The command registry includes `bash`, `cat`, `cp`,
+`env`, `find`, `grep`, `head`, `ls`, `mkdir`, `mv`, `printenv`, `pwd`, `rm`,
+`sed`, `sort`, `tail`, `touch`, `tr`, `uniq`, and `wc`, alongside shell builtins.
+The tests cover the workflows above rather than every flag. The interpreter
+keeps gbash's default policy of denying symlink traversal, including through
+relative links inside the workspace. The disk mount rejects opening special
+files such as named pipes or devices. Grant a directory whose contents and
+nested mounts you trust.
+
+The 10 MiB limit on opening regular files for reading does not apply to `touch`.
+Timestamp updates through ordinary `touch` and permission updates through
+`cp --preserve=mode` require a readable file descriptor. Those updates are
+unsupported on entries the process cannot open for reading. The mount copies
+ordinary permission bits only, dropping setuid, setgid, and sticky bits. The
+`chmod` command and ownership changes such as `cp --preserve=ownership` are
+unsupported.
+
+The candidate uses [gbash v0.0.41](https://github.com/ewhauser/gbash/tree/v0.0.41)
+at `7cc3528b7139d063e1ebc0edb19540c44ed32d40` and takes
+[just-bash at `ec5ab76`](https://github.com/vercel-labs/just-bash/tree/ec5ab766551d479f2782b078b373d49ddc78bd26)
+as the compatibility reference. This slice uses the upstream Go module as
+published. The candidate runs inside a trusted application process.
+
+Before switching the default, Windows needs a writable disk backend with the
+same directory-handle binding. The file tools need to share guest paths and
+mounts, and execution needs a finite default timeout and a limit that stops
+scripts on output overflow. This candidate honors the caller's context and
+optional timeout. The tool captures
+stdout and stderr together in write order, keeping up to 1 MiB per stream.
+The preview marks the output incomplete if either stream exceeds that limit.
+Full confined transcripts are not retained yet.
+
 ### 3. Set up message handling
 
 `HandleMessageFlow` is a session-backed chat flow. It loads or creates session state, runs the Genkit-backed agent loop, and persists every new model/tool message produced by the run:
@@ -274,7 +349,7 @@ Each pillar can be adopted independently. Use the full framework or pick individ
 
 | Tool | Constructor | Description |
 |------|------------|-------------|
-| Bash | `NewBashTool(g, cwd, ...opts)` | Shell command execution with timeout, env, spawn hooks |
+| Bash | `NewBashTool(g, cwd, ...opts)` | Host shell by default, with optional confined Bash on Linux and macOS |
 | Find | `NewFindTool(g, cwd, ...opts)` | Glob-based file discovery with `**`, `.gitignore`, and truncation |
 | Read | `NewReadTool(g, cwd, ...opts)` | File/image reading with pagination, truncation, auto-resize |
 | Edit | `NewEditTool(g, cwd, ...opts)` | Find-and-replace with exact/fuzzy matching, unified diff |
