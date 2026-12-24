@@ -17,4 +17,9 @@
 // Package flows provides agent execution flows for genkit-cowork, including
 // model/tool turn loops, session-backed messaging, periodic heartbeats, and
 // channel-routed reply delivery.
+//
+// Workspace configurations enable AgentLoopConfig.EnforceTools. The loop
+// advertises only the selected tools, refuses a whole batch containing a
+// forbidden request, and rejects forbidden restarts before dispatch. Other
+// callers retain Genkit's default tool handling unless they opt in.
 package flows

@@ -19,7 +19,10 @@
 package workspace
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -30,6 +33,7 @@ import (
 
 	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/flows"
 	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/plugins/skills"
+	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/utils"
 )
 
 // Definition describes the agent's role independently of host permissions and storage.
@@ -42,6 +46,7 @@ type Definition struct {
 	// ContextFiles holds direct Markdown documents in ascending filename order.
 	ContextFiles []flows.ContextFile
 	skillsDir    string
+	files        utils.FileOperator
 }
 
 // LoadOption configures how the host loads a definition.
@@ -49,32 +54,36 @@ type LoadOption func(*loadOptions)
 
 type loadOptions struct {
 	contextLimit int64
+	files        utils.FileOperator
+}
+
+// WithFileOperator selects the reader for definition files and packaged skills.
+func WithFileOperator(files utils.FileOperator) LoadOption {
+	return func(o *loadOptions) { o.files = files }
 }
 
 // Load reads instructions.md and optional agent.yaml, heartbeat.md and context/*.md from dir.
 // Use "." to explicitly select the current directory.
-func Load(dir string, opts ...LoadOption) (Definition, error) {
-	options := loadOptions{contextLimit: DefaultContextByteLimit}
+func Load(ctx context.Context, dir string, opts ...LoadOption) (Definition, error) {
+	options := loadOptions{contextLimit: DefaultContextByteLimit, files: utils.LocalFiles{}}
 	for _, opt := range opts {
 		opt(&options)
 	}
 	if dir == "" {
 		return Definition{}, fmt.Errorf("specify an agent directory containing instructions.md")
 	}
-	path := filepath.Join(dir, "instructions.md")
-	data, err := os.ReadFile(path)
+	if options.files == nil {
+		return Definition{}, fmt.Errorf("missing file operator")
+	}
+	instructions, err := readPrompt(ctx, options.files, filepath.Join(dir, "instructions.md"))
 	if err != nil {
 		return Definition{}, fmt.Errorf("load agent instructions: %w", err)
 	}
-	instructions := string(data)
-	if strings.TrimSpace(instructions) == "" {
-		return Definition{}, fmt.Errorf("%s: agent instructions must not be blank", path)
-	}
-	files, err := loadContext(filepath.Join(dir, "context"), options.contextLimit)
+	files, err := loadContext(ctx, options.files, filepath.Join(dir, "context"), options.contextLimit)
 	if err != nil {
 		return Definition{}, err
 	}
-	settings, err := loadSettings(filepath.Join(dir, "agent.yaml"))
+	settings, err := loadSettings(ctx, options.files, filepath.Join(dir, "agent.yaml"))
 	if err != nil {
 		return Definition{}, err
 	}
@@ -82,31 +91,48 @@ func Load(dir string, opts ...LoadOption) (Definition, error) {
 	if err != nil {
 		return Definition{}, fmt.Errorf("resolve skills directory: %w", err)
 	}
-	def := Definition{Instructions: instructions, ContextFiles: files, Settings: settings, skillsDir: skillsDir}
-	path = filepath.Join(dir, "heartbeat.md")
-	if _, err := os.Lstat(path); os.IsNotExist(err) {
+	def := Definition{
+		Instructions: instructions, ContextFiles: files, Settings: settings,
+		skillsDir: skillsDir, files: options.files,
+	}
+	path := filepath.Join(dir, "heartbeat.md")
+	if _, err := options.files.Lstat(ctx, path); errors.Is(err, os.ErrNotExist) {
 		return def, nil
 	} else if err != nil {
 		return Definition{}, fmt.Errorf("locate heartbeat instructions: %w", err)
 	}
-	data, err = os.ReadFile(path)
+	def.HeartbeatPrompt, err = readPrompt(ctx, options.files, path)
 	if err != nil {
 		return Definition{}, fmt.Errorf("load heartbeat instructions: %w", err)
 	}
-	def.HeartbeatPrompt = string(data)
-	if strings.TrimSpace(def.HeartbeatPrompt) == "" {
-		return Definition{}, fmt.Errorf("%s: heartbeat instructions must not be blank", path)
-	}
 	return def, nil
+}
+
+func readPrompt(ctx context.Context, files utils.FileOperator, path string) (string, error) {
+	f, err := files.Open(ctx, path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", path, err)
+	}
+	text := string(data)
+	if strings.TrimSpace(text) == "" {
+		return "", fmt.Errorf("%s: instructions must not be blank", path)
+	}
+	return text, nil
 }
 
 // DefineSkillTool registers resolve-skill for the selected definition when
 // agent.yaml permits it and at least one valid skill is available. An omitted
 // allowlist permits all local skills. Call only if the host permits the tool,
 // and add its name to ChatConfig defaults only when the returned tool is non-nil.
-func (d Definition) DefineSkillTool(g *genkit.Genkit, allowed ...string) (ai.Tool, error) {
+func (d Definition) DefineSkillTool(ctx context.Context, g *genkit.Genkit, allowed ...string) (ai.Tool, error) {
 	if d.skillsDir == "" || (d.Settings.Tools != nil && !slices.Contains(d.Settings.Tools, skills.ResolverName)) {
 		return nil, nil
 	}
-	return skills.DefineFromDir(g, d.skillsDir, allowed...)
+	s := skills.Skills{SkillsDir: d.skillsDir, AllowedSkills: allowed, Files: d.files}
+	return s.DefineFromDir(ctx, g)
 }

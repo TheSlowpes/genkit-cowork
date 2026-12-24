@@ -54,7 +54,7 @@ func TestTUIReview(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	def, err := chatDefinition(dir, true)
+	def, err := chatDefinition(ctx, dir, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,10 @@ func TestTUIReview(t *testing.T) {
 		t.Fatalf("disabled heartbeat created a runner: %v, %v", h, err)
 	}
 	def.Settings.Heartbeat.Enabled = new(true)
-	genkit.DefineTool(g, "read", "Read", func(*ai.ToolContext, string) (string, error) {
+	type readInput struct {
+		Path string `json:"path"`
+	}
+	genkit.DefineTool(g, "read", "Read", func(*ai.ToolContext, readInput) (string, error) {
 		t.Error("heartbeat executed a chat tool")
 		return "", nil
 	})
@@ -128,7 +131,7 @@ func TestTUIReview(t *testing.T) {
 		t.Fatalf("unexpected alert: %+v", got)
 	}
 	send()
-	part := ai.NewToolRequestPart(&ai.ToolRequest{Name: "read", Input: "file", Ref: "1"})
+	part := ai.NewToolRequestPart(&ai.ToolRequest{Name: "read", Input: readInput{Path: "file"}, Ref: "1"})
 	reviewResponse = &ai.Message{Role: ai.RoleModel, Content: []*ai.Part{part}}
 	h.Run(ctx, time.Now())
 	if reviews != 3 {
@@ -147,7 +150,7 @@ func TestSelectedRole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	def, err := chatDefinition(dir, true)
+	def, err := chatDefinition(t.Context(), dir, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +202,7 @@ func TestChatPromptSelection(t *testing.T) {
 	path := filepath.Join(dir, "instructions.md")
 	checkError := func() {
 		t.Helper()
-		if _, err := chatDefinition(dir, false); err == nil || !strings.Contains(err.Error(), path) {
+		if _, err := chatDefinition(t.Context(), dir, false); err == nil || !strings.Contains(err.Error(), path) {
 			t.Fatalf("want startup error naming %s, got %v", path, err)
 		}
 	}
@@ -222,7 +225,7 @@ func TestChatPromptSelection(t *testing.T) {
 		true:  "find and read tools only",
 		false: "bash, find, read, edit, write, and memory search tools",
 	} {
-		def, err := chatDefinition("", readOnly)
+		def, err := chatDefinition(t.Context(), "", readOnly)
 		if err != nil {
 			t.Fatal(err)
 		}

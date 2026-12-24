@@ -33,9 +33,11 @@ const defaultCoworkMaxTurns = 50
 // AgentLoopConfig configures model/tool behavior for each loop run.
 type AgentLoopConfig struct {
 	Model string `json:"model,omitempty"`
-	// Tools lists the tools to advertise and permit. An explicit empty slice
-	// denies all calls. Nil leaves tool policy to Genkit and host middleware.
-	Tools        []string    `json:"tools,omitzero"`
+	// Tools lists tools to advertise. Genkit handles dispatch by default.
+	Tools []string `json:"tools,omitzero"`
+	// EnforceTools restricts model requests and execution to Tools, including
+	// restarts. When enabled, an empty or nil list denies all tools.
+	EnforceTools bool        `json:"enforceTools,omitempty"`
 	SystemPrompt ai.PromptFn `json:"-"`
 	MaxTurns     int         `json:"maxTurns,omitempty"`
 }
@@ -196,7 +198,13 @@ func agentLoopHandler(ctx context.Context, input *AgentLoopInput, options *agent
 	var toolsRef []ai.ToolRef
 	for _, toolName := range config.Tools {
 		if tool, ok := options.operator.LookupTool(toolName); ok {
-			toolsRef = append(toolsRef, tool)
+			if config.EnforceTools {
+				// Genkit rejects duplicate WithTools options. Replace the model's
+				// definitions after Genkit has applied the host options instead.
+				recorder.tools = append(recorder.tools, tool.Definition())
+			} else {
+				toolsRef = append(toolsRef, tool)
+			}
 		}
 	}
 	if len(toolsRef) > 0 {

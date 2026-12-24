@@ -96,11 +96,11 @@ func (h *tuiChannelHandler) Acknowledge(_ context.Context, _ *flows.AcknowledgeI
 	return nil
 }
 
-func chatDefinition(dir string, readOnly bool) (workspace.Definition, error) {
+func chatDefinition(ctx context.Context, dir string, readOnly bool) (workspace.Definition, error) {
 	var instructions string
 	switch {
 	case dir != "":
-		return workspace.Load(dir, workspace.WithContextByteLimit(64<<10))
+		return workspace.Load(ctx, dir)
 	case readOnly:
 		instructions = "You are a helpful assistant running in a terminal. " +
 			"You have access to find and read tools only. " +
@@ -113,16 +113,20 @@ func chatDefinition(dir string, readOnly bool) (workspace.Definition, error) {
 	return workspace.Definition{Instructions: instructions}, nil
 }
 
+func checkAgentDir(err error) {
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "AGENT_DIR: %v\n", err)
+		os.Exit(1)
+	}
+}
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	readOnly := readOnlyMode()
 	dir := os.Getenv("AGENT_DIR")
-	def, err := chatDefinition(dir, readOnly)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "AGENT_DIR: %v\n", err)
-		os.Exit(1)
-	}
+	def, err := chatDefinition(ctx, dir, readOnly)
+	checkAgentDir(err)
 
 	// 1. Initialize Genkit with the Google AI plugin.
 	g := genkit.Init(ctx,
@@ -162,11 +166,8 @@ func main() {
 		tools.NewSearchSessionMemoryTool(g, vectorOperator)
 		tools.NewSearchTenantMemoryTool(g, vectorOperator)
 		agentTools = []string{"bash", "find", "read", "edit", "write", "search-session-memory", "search-tenant-memory"}
-		resolver, err := def.DefineSkillTool(g)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "AGENT_DIR: %v\n", err)
-			os.Exit(1)
-		}
+		resolver, err := def.DefineSkillTool(ctx, g)
+		checkAgentDir(err)
 		if resolver != nil {
 			agentTools = append(agentTools, resolver.Name())
 		}
@@ -183,10 +184,7 @@ func main() {
 		agentCfg.SystemPrompt = flows.BuildSystemPrompt(flows.SystemPromptOptions{CustomPrompt: def.Instructions})
 	} else {
 		agentCfg, err = def.ChatConfig(g, agentCfg, "googleai/gemini-2.5-pro")
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "AGENT_DIR: %v\n", err)
-			os.Exit(1)
-		}
+		checkAgentDir(err)
 	}
 
 	// 5. Set up the TUI channel handler and SendReply flow.
@@ -207,10 +205,7 @@ func main() {
 
 	// 7. Wire up the Heartbeat flow; it delivers alerts to the TUI channel.
 	heartbeat, err := tuiHeartbeat(ctx, g, store, def, replyFlow)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "AGENT_DIR: %v\n", err)
-		os.Exit(1)
-	}
+	checkAgentDir(err)
 	if heartbeat != nil {
 		heartbeat.Start(ctx)
 		defer heartbeat.Stop()

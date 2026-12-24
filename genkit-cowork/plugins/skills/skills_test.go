@@ -25,6 +25,8 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+
+	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/utils"
 )
 
 // mkSkill creates a minimal SKILL.md in a temporary directory and returns the
@@ -59,7 +61,7 @@ func TestDiscoverSkills_Basic(t *testing.T) {
 	mkSkill(t, root, "alpha", "Alpha skill", "Alpha body")
 	mkSkill(t, root, "beta", "Beta skill", "Beta body")
 
-	skills, err := discoverSkills(root)
+	skills, err := discoverSkills(t.Context(), utils.LocalFiles{}, root)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -71,13 +73,15 @@ func TestDiscoverSkills_Basic(t *testing.T) {
 func TestDiscoverSkills_SkipsInvalidSkill(t *testing.T) {
 	root := t.TempDir()
 	mkSkill(t, root, "valid", "Valid skill", "Valid body")
+	mkSkill(t, root, "blank", "Blank body", "\t\n\u2003")
+	mkSkill(t, root, "empty", "Empty body", "")
 
 	// Create a directory without a SKILL.md
 	if err := os.MkdirAll(filepath.Join(root, "no-skill"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	skills, err := discoverSkills(root)
+	skills, err := discoverSkills(t.Context(), utils.LocalFiles{}, root)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -111,7 +115,7 @@ func TestParseSkillMetadata_FullMetadata(t *testing.T) {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
-	got, err := parseSkillMetadata(dir)
+	got, err := parseSkillMetadata(t.Context(), utils.LocalFiles{}, dir)
 	if err != nil {
 		t.Fatalf("parseSkillMetadata() error = %v", err)
 	}

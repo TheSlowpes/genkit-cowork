@@ -19,6 +19,7 @@ package workspace_test
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,9 +27,12 @@ import (
 
 	"github.com/firebase/genkit/go/ai"
 	"github.com/firebase/genkit/go/genkit"
+	"github.com/google/go-cmp/cmp"
 
 	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/flows"
 	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/memory"
+	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/plugins/skills"
+	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/utils"
 	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/workspace"
 )
 
@@ -44,35 +48,88 @@ func writeSkill(t *testing.T, root, name, description, body string) {
 	}
 }
 
+type recordingFiles struct {
+	utils.LocalFiles
+	opened []string
+}
+
+func (f *recordingFiles) Open(ctx context.Context, path string) (io.ReadCloser, error) {
+	f.opened = append(f.opened, filepath.Base(path))
+	return f.LocalFiles.Open(ctx, path)
+}
+
+// checkSkillBody decodes the type-erased output returned by Genkit.
+func checkSkillBody(t *testing.T, output any, want string) {
+	t.Helper()
+	data, err := json.Marshal(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result skills.SkillToolOutput
+	if err := json.Unmarshal(data, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Body != want {
+		t.Fatalf("unexpected skill body: got %d bytes, want %d", len(result.Body), len(want))
+	}
+}
+
+func TestSkillReads(t *testing.T) {
+	ctx := t.Context()
+	dir := settingsDir(t, "{}")
+	body := strings.Repeat("x", 70<<10)
+	writeSkill(t, dir, "long", "Long line", body)
+	files := &recordingFiles{}
+	def, err := workspace.Load(ctx, dir, workspace.WithFileOperator(files))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool, err := def.DefineSkillTool(ctx, genkit.Init(ctx))
+	if err != nil || tool == nil {
+		t.Fatalf("resolver = %v, error = %v", tool, err)
+	}
+	result, err := tool.RunRawMultipart(ctx, "long")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result == nil {
+		t.Fatal("missing resolver output")
+	}
+	checkSkillBody(t, result.Output, body)
+	if diff := cmp.Diff([]string{"instructions.md", "agent.yaml", "SKILL.md", "SKILL.md"}, files.opened); diff != "" {
+		t.Errorf("definition and skill reads (-want +got):\n%s", diff)
+	}
+}
+
 func TestPackagedSkills(t *testing.T) {
 	t.Chdir(t.TempDir())
 	writeSkill(t, ".", "ambient", "Outside", "Wrong procedure")
 	for _, tc := range []struct {
 		name, settings, request string
+		reviewBody              string
+		wantError               string
 	}{
-		{"allowed", "tools: [resolve-skill]", "review"},
-		{"denied", "{}", "hidden"},
-		{"missing", "{}", ""},
-		{"disabled", "tools: []", ""},
-		{"unavailable", "tools: [resolve-skill]", ""},
+		{"allowed", "tools: [resolve-skill]", "review", "Old procedure", ""},
+		{"denied", "{}", "hidden", "Old procedure", "no skill found"},
+		{"missing", "{}", "", "", ""},
+		{"disabled", "tools: []", "", "Old procedure", ""},
+		{"unavailable", "tools: [resolve-skill]", "", " \t", `tools[0] "resolve-skill" is unavailable or forbidden`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			dir := settingsDir(t, tc.settings)
-			if tc.name != "missing" {
+			if tc.reviewBody != "" {
 				writeSkill(t, dir, "hidden", "Private", "Secret procedure")
 				writeSkill(t, dir, "invalid", "", "Missing description")
-				if tc.name != "unavailable" {
-					writeSkill(t, dir, "review", "Check claims", "Old procedure")
-				}
+				writeSkill(t, dir, "review", "Check claims", tc.reviewBody)
 			}
-			def, err := workspace.Load(dir)
+			def, err := workspace.Load(ctx, dir)
 			if err != nil {
 				t.Fatal(err)
 			}
 			g := genkit.Init(ctx)
 			defaults := flows.AgentLoopConfig{Model: "test/reviewer", MaxTurns: 3}
-			tool, err := def.DefineSkillTool(g, "review", "invalid", "ambient")
+			tool, err := def.DefineSkillTool(ctx, g, "review", "invalid", "ambient")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -88,6 +145,9 @@ func TestPackagedSkills(t *testing.T) {
 				Supports: &ai.ModelSupports{SystemRole: true, Multiturn: true, Tools: true},
 			}, func(_ context.Context, req *ai.ModelRequest, _ ai.ModelStreamCallback) (*ai.ModelResponse, error) {
 				calls++
+				if len(req.Messages) == 0 || req.Messages[0] == nil {
+					t.Fatal("missing prompt")
+				}
 				if tc.request == "" {
 					if len(req.Tools) != 0 || strings.Contains(req.Messages[0].Text(), "resolve-skill") {
 						t.Fatal("unexpected resolver in request")
@@ -104,23 +164,21 @@ func TestPackagedSkills(t *testing.T) {
 					part := ai.NewToolRequestPart(&ai.ToolRequest{Name: "resolve-skill", Input: tc.request, Ref: "1"})
 					return &ai.ModelResponse{Message: &ai.Message{Role: ai.RoleModel, Content: []*ai.Part{part}}}, nil
 				} else {
-					response := req.Messages[len(req.Messages)-1].Content[0].ToolResponse
+					last := req.Messages[len(req.Messages)-1]
+					if last == nil || len(last.Content) == 0 || last.Content[0] == nil {
+						t.Fatal("missing skill response part")
+					}
+					response := last.Content[0].ToolResponse
 					if response == nil {
 						t.Fatal("missing skill response")
 					}
-					data, err := json.Marshal(response.Output)
-					var result struct {
-						Body string `json:"body"`
-					}
-					if err != nil || json.Unmarshal(data, &result) != nil || result.Body != body {
-						t.Fatalf("unexpected skill output: %s, %v", data, err)
-					}
+					checkSkillBody(t, response.Output, body)
 				}
 				return &ai.ModelResponse{Message: ai.NewModelTextMessage("Done"), FinishReason: ai.FinishReasonStop}, nil
 			})
 			cfg, err := def.ChatConfig(g, defaults)
-			if tc.name == "unavailable" {
-				if err == nil || !strings.Contains(err.Error(), `tools[0] "resolve-skill" is unavailable or forbidden`) || calls != 0 {
+			if tc.wantError != "" && tc.request == "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) || calls != 0 {
 					t.Fatalf("want startup rejection, got %v, calls %d", err, calls)
 				}
 				return
@@ -134,8 +192,8 @@ func TestPackagedSkills(t *testing.T) {
 			_, err = flow.Run(ctx, &flows.HandleMessageInput{
 				SessionID: "test", TenantID: "local", Origin: memory.UIMessage, Content: *ai.NewUserTextMessage("Review"),
 			})
-			if tc.name == "denied" {
-				if err == nil || !strings.Contains(err.Error(), "no skill found") || calls != 1 {
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) || calls != 1 {
 					t.Fatalf("want denied lookup, got %v, calls %d", err, calls)
 				}
 			} else if err != nil || calls == 0 || (tc.request != "" && calls != 2) {

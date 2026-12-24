@@ -404,10 +404,14 @@ any tool restarts.
 The file cannot register tools, grant filesystem access or configure credentials.
 
 Other hosts can import `github.com/TheSlowpes/genkit-cowork/genkit-cowork/workspace`
-and call `workspace.Load(dir)`. After registering models and tools, call
+and call `workspace.Load(ctx, dir)`. Use `workspace.WithFileOperator` to supply
+a reader for both the definition and its skills. After registering models and tools, call
 `def.ChatConfig(g, defaults, additionalModels...)` with a `flows.AgentLoopConfig`
 whose `Tools` list contains only approved names. Pass the result to
-`flows.WithCustomAgentConfig`. The host controls per-message overrides.
+`flows.WithCustomAgentConfig`. Workspace chat and heartbeat configurations set
+`EnforceTools`, so the model sees only the approved list even when generation
+options supply other tools. Plain flow configurations retain Genkit's default
+dispatch behavior. The host controls per-message overrides.
 
 ### Schedule a conversation review
 
@@ -465,7 +469,7 @@ Hosts that build their own prompt can set a different limit and pass
 `def.ContextFiles` to `flows.SystemPromptOptions.ContextFiles`:
 
 ```go
-def, err := workspace.Load(dir, workspace.WithContextByteLimit(32<<10))
+def, err := workspace.Load(ctx, dir, workspace.WithContextByteLimit(32<<10))
 if err != nil {
     return nil, err
 }
@@ -497,7 +501,10 @@ It never searches the launch directory for other skills. Omit `tools` to include
 the resolver when skills are available. Requesting it explicitly without a valid
 skill or with `READ_ONLY=1` stops startup.
 
-Hosts that permit the resolver can call `def.DefineSkillTool(g, "claim-review")`
+Discovery skips skills with blank bodies. The resolver reads the full body
+when called, so changes to the procedure take effect without restarting.
+
+Hosts that permit the resolver can call `def.DefineSkillTool(ctx, g, "claim-review")`
 before `ChatConfig` to restrict discovery and lookup to that name. Check the
 error and append `tool.Name()` to `defaults.Tools` only for a non-nil tool.
 Omitting the names allows all packaged skills.

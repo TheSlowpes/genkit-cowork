@@ -29,6 +29,7 @@ import (
 type agentLoopRecorder struct {
 	sessionID string
 	config    AgentLoopConfig
+	tools     []*ai.ToolDefinition
 	bus       *EventBus
 
 	mu           sync.Mutex
@@ -69,7 +70,7 @@ func (r *agentLoopRecorder) wrapGenerate(ctx context.Context, params *ai.Generat
 	var messages []*ai.Message
 	if params != nil {
 		// Genkit dispatches restarts concurrently before the first model call.
-		if params.Iteration == 0 && params.Options != nil && params.Options.Resume != nil {
+		if r.config.EnforceTools && params.Iteration == 0 && params.Options != nil && params.Options.Resume != nil {
 			for _, part := range params.Options.Resume.Restart {
 				if part == nil || part.ToolRequest == nil {
 					return nil, fmt.Errorf("restart batch: expected a tool request")
@@ -110,6 +111,9 @@ func (r *agentLoopRecorder) wrapGenerate(ctx context.Context, params *ai.Generat
 }
 
 func (r *agentLoopRecorder) wrapModel(ctx context.Context, params *ai.ModelParams, next ai.ModelNext) (*ai.ModelResponse, error) {
+	if r.config.EnforceTools && params != nil && params.Request != nil {
+		params.Request.Tools = slices.Clone(r.tools)
+	}
 	startedAt := time.Now()
 	response, err := next(ctx, params)
 	duration := time.Since(startedAt)
@@ -118,7 +122,7 @@ func (r *agentLoopRecorder) wrapModel(ctx context.Context, params *ai.ModelParam
 	}
 	// Genkit dispatches siblings concurrently and drops earlier turns on error.
 	// Replace the entire denied batch before publishing any model claims.
-	if err == nil && response != nil && response.Message != nil && r.config.Tools != nil {
+	if err == nil && response != nil && response.Message != nil && r.config.EnforceTools {
 		for _, request := range response.ToolRequests() {
 			if r.checkTool(request.Name) != nil {
 				response = &ai.ModelResponse{
@@ -167,7 +171,7 @@ func (r *agentLoopRecorder) wrapModel(ctx context.Context, params *ai.ModelParam
 }
 
 func (r *agentLoopRecorder) checkTool(name string) error {
-	if allowed := r.config.Tools; allowed != nil && !slices.Contains(allowed, name) {
+	if r.config.EnforceTools && !slices.Contains(r.config.Tools, name) {
 		return fmt.Errorf("tool %q is not permitted by the agent configuration", name)
 	}
 	return nil

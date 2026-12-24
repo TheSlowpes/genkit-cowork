@@ -17,6 +17,7 @@
 package workspace
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +30,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/flows"
+	"github.com/TheSlowpes/genkit-cowork/genkit-cowork/utils"
 )
 
 // Settings holds agent.yaml overrides. Zero values inherit host defaults.
@@ -47,8 +49,8 @@ type HeartbeatSettings struct {
 	Interval time.Duration
 }
 
-func loadSettings(path string) (Settings, error) {
-	f, err := os.Open(path)
+func loadSettings(ctx context.Context, op utils.FileOperator, path string) (Settings, error) {
+	f, err := op.Open(ctx, path)
 	if errors.Is(err, os.ErrNotExist) {
 		return Settings{}, nil
 	}
@@ -73,7 +75,7 @@ func loadSettings(path string) (Settings, error) {
 	return settings, nil
 }
 
-// Inspect tags before decoding: YAML otherwise accepts fractional integers
+// decodeSettings inspects tags first: YAML otherwise accepts fractional integers
 // and treats tools: null as an omitted list, restoring host permissions.
 func decodeSettings(root *yaml.Node) (Settings, error) {
 	var s Settings
@@ -168,6 +170,7 @@ func (d Definition) HeartbeatConfig(defaults flows.HeartbeatConfig) (flows.Heart
 		agent = *defaults.AgentConfig
 	}
 	agent.Tools = append([]string{}, agent.Tools...)
+	agent.EnforceTools = true
 	if d.HeartbeatPrompt != "" {
 		agent.SystemPrompt = flows.BuildSystemPrompt(flows.SystemPromptOptions{CustomPrompt: d.HeartbeatPrompt})
 	}
@@ -202,6 +205,7 @@ func (d Definition) ChatConfig(g *genkit.Genkit, defaults flows.AgentLoopConfig,
 	}
 	// Freeze the host-approved selection, including an empty allowlist.
 	cfg.Tools = append([]string{}, cfg.Tools...)
+	cfg.EnforceTools = true
 	for i, name := range cfg.Tools {
 		if !slices.Contains(defaults.Tools, name) || genkit.LookupTool(g, name) == nil {
 			return flows.AgentLoopConfig{}, fmt.Errorf("agent.yaml: tools[%d] %q is unavailable or forbidden", i, name)

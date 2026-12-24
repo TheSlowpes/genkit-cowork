@@ -51,7 +51,7 @@ func TestChatContext(t *testing.T) {
 	write("context/10-policy.md", "Check policy numbers.")
 	write("context/notes.txt", "Ignore this.")
 	write("context/nested.md/more.md", "Ignore this.")
-	def, err := chatDefinition(dir, true)
+	def, err := chatDefinition(t.Context(), dir, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestChatContext(t *testing.T) {
 		}
 	}
 	write("context/large.md", strings.Repeat("x", 64<<10))
-	if _, err := chatDefinition(dir, true); err == nil || !strings.Contains(err.Error(), "large.md") {
+	if _, err := chatDefinition(t.Context(), dir, true); err == nil || !strings.Contains(err.Error(), "large.md") {
 		t.Fatalf("want startup error naming large.md, got %v", err)
 	}
 }
