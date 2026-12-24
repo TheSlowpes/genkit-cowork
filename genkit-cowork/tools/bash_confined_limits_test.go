@@ -311,7 +311,9 @@ func TestConfinedBashRunsSubshellInReadOnlyMount(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(reference, "notes"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	writeTestFile(t, filepath.Join(reference, "notes", "sample.txt"), "sample\n")
+	if err := os.WriteFile(filepath.Join(reference, "notes", "sample.txt"), []byte("sample\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	workspace := openTestWorkspace(t, t.TempDir(),
 		WithMount(WorkspaceMount{HostDir: reference, GuestPath: "/reference"}))
 	bash, err := NewWorkspaceBashTool(genkit.Init(t.Context()), workspace)
@@ -319,7 +321,7 @@ func TestConfinedBashRunsSubshellInReadOnlyMount(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out := runBashTool(t, bash, `(cd /reference/notes && cat sample.txt) && pwd`)
+	out := runBashTool(t, bash, `(cd /reference/notes && [[ -r sample.txt ]] && cat sample.txt) && pwd`)
 	if out.ExitCode != 0 || out.Content != "sample\n/workspace\n" {
 		t.Errorf("Bash in read-only mount = %+v; want sample.txt contents and the parent working directory", out)
 	}

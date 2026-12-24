@@ -93,7 +93,7 @@ func (w bashWorkspace) Stat(_ context.Context, name string) (fs.FileInfo, error)
 	if err != nil {
 		return nil, err
 	}
-	return w.root.Stat(rel)
+	return bashGuestInfo(w.root.Stat(rel))
 }
 
 func (w bashWorkspace) Lstat(_ context.Context, name string) (fs.FileInfo, error) {
@@ -101,7 +101,47 @@ func (w bashWorkspace) Lstat(_ context.Context, name string) (fs.FileInfo, error
 	if err != nil {
 		return nil, err
 	}
-	return w.root.Lstat(rel)
+	return bashGuestInfo(w.root.Lstat(rel))
+}
+
+// bashGuestInfo translates ownership for gbash's virtual permission checks.
+// The host still checks every operation through os.Root with its original modes.
+func bashGuestInfo(info fs.FileInfo, err error) (fs.FileInfo, error) {
+	if err != nil {
+		return nil, err
+	}
+	owner, ok := gbfs.OwnershipFromFileInfo(info)
+	if !ok {
+		return info, nil
+	}
+	return bashGuestFileInfo{
+		FileInfo: info,
+		owner: gbfs.FileOwnership{
+			UID: bashGuestID(owner.UID, uint32(os.Geteuid()), gbfs.DefaultOwnerUID),
+			GID: bashGuestID(owner.GID, uint32(os.Getegid()), gbfs.DefaultOwnerGID),
+		},
+	}, nil
+}
+
+// Swap IDs so an unrelated host account with the guest ID stays distinct.
+func bashGuestID(id, host, guest uint32) uint32 {
+	switch id {
+	case host:
+		return guest
+	case guest:
+		return host
+	default:
+		return id
+	}
+}
+
+type bashGuestFileInfo struct {
+	fs.FileInfo
+	owner gbfs.FileOwnership
+}
+
+func (i bashGuestFileInfo) Ownership() (gbfs.FileOwnership, bool) {
+	return i.owner, true
 }
 
 func (w bashWorkspace) ReadDir(ctx context.Context, name string) ([]fs.DirEntry, error) {
@@ -130,7 +170,7 @@ func (w bashWorkspace) ReadDir(ctx context.Context, name string) ([]fs.DirEntry,
 		}
 		// DirEntry.Info from os.File.ReadDir can stat by pathname later.
 		// Capture metadata through the opened directory instead.
-		info, err := dir.Lstat(name)
+		info, err := bashGuestInfo(dir.Lstat(name))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -334,7 +374,7 @@ func (f bashWorkspaceFile) Seek(offset int64, whence int) (int64, error) {
 
 func (f bashWorkspaceFile) Stat() (fs.FileInfo, error) {
 	info, err := f.file.Stat()
-	return info, bashWorkspaceFileError(err)
+	return bashGuestInfo(info, bashWorkspaceFileError(err))
 }
 
 func (f bashWorkspaceFile) Close() error {

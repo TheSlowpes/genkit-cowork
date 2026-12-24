@@ -100,7 +100,10 @@ with `NewConfinedBashOperator(hostDir)` and pass it with `WithCustomBashOperator
 
 Confined Bash scripts start at the guest mount and changes there persist on
 disk. Use Bash syntax and slash-separated guest paths on every platform.
-Subshells such as `(cd /project && cat notes.txt)` run in the same interpreter.
+Subshells such as `(cd /project && [[ -r notes.txt ]] && cat notes.txt)` run
+in the same interpreter. On Linux and macOS, Bash maps the host process's
+effective user and group to the guest user and group for permission checks.
+Host permissions and read-only mount restrictions still apply.
 The separate `bash` command is unavailable. Use `source ./script.sh` to run a
 workspace script in the current shell.
 The working directory, variables, functions, and virtual files are fresh on
