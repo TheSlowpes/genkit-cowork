@@ -116,6 +116,22 @@ func (r *agentLoopRecorder) wrapModel(ctx context.Context, params *ai.ModelParam
 	if response != nil && response.Request == nil && params != nil {
 		response.Request = params.Request
 	}
+	// Genkit dispatches siblings concurrently and drops earlier turns on error.
+	// Replace the entire denied batch before publishing any model claims.
+	if err == nil && response != nil && response.Message != nil && r.config.Tools != nil {
+		for _, request := range response.ToolRequests() {
+			if r.checkTool(request.Name) != nil {
+				response = &ai.ModelResponse{
+					Request:      response.Request,
+					Usage:        response.Usage,
+					FinishReason: ai.FinishReasonStop,
+					Message: ai.NewModelTextMessage(
+						"No tools ran in this turn because the agent configuration forbids a requested tool."),
+				}
+				break
+			}
+		}
+	}
 	if response != nil && response.Message != nil {
 		emitIfBus(r.bus, ctx, MessageStart, MessageContext{
 			SessionID: r.sessionID,
@@ -127,16 +143,6 @@ func (r *agentLoopRecorder) wrapModel(ctx context.Context, params *ai.ModelParam
 			Role:      response.Message.Role,
 			Message:   response.Message,
 		})
-	}
-
-	// Genkit runs sibling requests concurrently and drops their results on
-	// error. Check the whole response before any tool can change state.
-	if err == nil && r.config.Tools != nil {
-		for _, request := range response.ToolRequests() {
-			if err = r.checkTool(request.Name); err != nil {
-				break
-			}
-		}
 	}
 
 	record := agentLoopModelRecord{

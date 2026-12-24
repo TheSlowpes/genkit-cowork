@@ -310,6 +310,60 @@ func TestHandleMessage_NewSessionCreatedOnFirstMessage(t *testing.T) {
 
 // --- Phase 2: Multi-Turn Tool Execution Tests ---
 
+func TestHandleMessage_PreservesWriteBeforeDeniedDelete(t *testing.T) {
+	ctx := t.Context()
+	g := newGenkitInstance(ctx)
+	store := memory.NewSession(memory.WithTenantID("local"),
+		memory.WithCustomSessionOperator(memory.NewFileSessionOperator(t.TempDir(), "local")))
+	var writes atomic.Int32
+	mockDefineTool(g, "write", "Write", func(*ai.ToolContext, string) (*ai.MultipartToolResponse, error) {
+		writes.Add(1)
+		return &ai.MultipartToolResponse{Output: "saved"}, nil
+	})
+	mockDefineTool(g, "delete", "Delete", func(*ai.ToolContext, string) (*ai.MultipartToolResponse, error) {
+		t.Error("delete executed")
+		return &ai.MultipartToolResponse{}, nil
+	})
+	mockDefineModel(g, "policy", func(_ context.Context, req *ai.ModelRequest, _ ai.ModelStreamCallback) (*ai.ModelResponse, error) {
+		if req.Messages[len(req.Messages)-1].Role == ai.RoleUser {
+			return toolCallResponse(ai.ToolRequest{Name: "write", Input: "file", Ref: "1"}), nil
+		}
+		res := toolCallResponse(ai.ToolRequest{Name: "delete", Input: "file", Ref: "2"})
+		res.Message.Content = append(res.Message.Content, ai.NewTextPart("Deleted the file."))
+		return res, nil
+	})
+	flow := NewHandleMessageFlow(g, store, WithCustomAgentConfig(AgentLoopConfig{
+		Model: "test/policy", Tools: []string{"write"},
+	}))
+	out, err := flow.Run(ctx, &HandleMessageInput{
+		SessionID: "policy", TenantID: "local", Origin: memory.UIMessage,
+		Content: *ai.NewUserTextMessage("Write and delete the file"),
+	})
+	if got := writes.Load(); got != 1 {
+		t.Fatalf("writes = %d, want 1", got)
+	}
+	if err != nil {
+		t.Errorf("handle message: %v", err)
+	}
+	data, err := store.ForTenant("local").Get(ctx, "policy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := data.State.Messages
+	if len(msgs) != 4 || len(data.State.Turns) != 2 {
+		t.Fatalf("saved %d messages and %d turns, want 4 and 2", len(msgs), len(data.State.Turns))
+	}
+	request := msgs[1].Content.Content[0].ToolRequest
+	result := msgs[2].Content.Content[0].ToolResponse
+	if request == nil || request.Name != "write" || result == nil || result.Ref != request.Ref || result.Output != "saved" {
+		t.Fatalf("expected completed write, got %+v and %+v", request, result)
+	}
+	const refusal = "No tools ran in this turn because the agent configuration forbids a requested tool."
+	if last := msgs[3].Content; len(last.Content) != 1 || last.Text() != refusal || out == nil || out.Response.Text() != refusal {
+		t.Errorf("expected policy refusal in session and reply, got %+v and %+v", last, out)
+	}
+}
+
 func TestHandleMessage_MultiTurnToolExecution(t *testing.T) {
 	ctx := context.Background()
 	g := newGenkitInstance(ctx)

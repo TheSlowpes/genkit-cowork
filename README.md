@@ -397,8 +397,10 @@ model shown above. `maxTurns` must be a positive integer. `READ_ONLY=1` limits
 selection to `find` and `read`, even if other tools are registered. Use `tools: []`
 to disable all chat tools. Unknown keys and forbidden selections stop startup.
 If the model requests a forbidden tool, no tool in that response runs.
-The same rule applies to `ToolRestarts`: if a batch includes a forbidden tool,
-the agent loop rejects the entire batch before any tool restarts.
+The loop returns a policy refusal in place of the model response. Chat saves
+the refusal alongside completed tool calls from earlier turns.
+If `ToolRestarts` includes a forbidden tool, the loop returns an error before
+any tool restarts.
 The file cannot register tools, grant filesystem access or configure credentials.
 
 Other hosts can import `github.com/TheSlowpes/genkit-cowork/genkit-cowork/workspace`

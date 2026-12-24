@@ -175,13 +175,16 @@ func TestAgentLoopRejectsMixedToolRequestsBeforeExecution(t *testing.T) {
 			ai.ToolRequest{Name: "write", Input: "file", Ref: "2"},
 		), nil
 	})
-	_, err := NewAgentLoop(g).Run(ctx, &AgentLoopInput{
+	out, err := NewAgentLoop(g).Run(ctx, &AgentLoopInput{
 		SessionID: "mixed",
 		Messages:  []*ai.Message{ai.NewUserTextMessage("Update file")},
 		Config:    AgentLoopConfig{Model: "test/mixed", Tools: []string{"write"}},
 	})
-	if err == nil || !strings.Contains(err.Error(), `tool "delete" is not permitted`) {
-		t.Errorf("want policy error for delete, got %v", err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.FinishReason != ai.FinishReasonStop || !strings.Contains(out.Response.Text(), "No tools ran") {
+		t.Errorf("want policy refusal, got %+v", out)
 	}
 	if got := calls.Load(); got != 0 {
 		t.Errorf("executed %d tools, want 0", got)

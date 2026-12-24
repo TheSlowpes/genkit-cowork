@@ -44,18 +44,7 @@ func settingsDir(t *testing.T, settings string) string {
 	return dir
 }
 
-func TestInvalidSettings(t *testing.T) {
-	g := genkit.Init(t.Context())
-	genkit.DefineModel(g, "test/default", &ai.ModelOptions{},
-		func(context.Context, *ai.ModelRequest, ai.ModelStreamCallback) (*ai.ModelResponse, error) {
-			t.Fatal("model called during setup")
-			return nil, nil
-		})
-	genkit.DefineTool(g, "write", "Write", func(*ai.ToolContext, string) (string, error) {
-		t.Fatal("forbidden tool called")
-		return "", nil
-	})
-	defaults := flows.AgentLoopConfig{Model: "test/default", Tools: []string{"read"}}
+func TestLoadRejectsInvalidSettings(t *testing.T) {
 	for body, want := range map[string]string{
 		"cwd: /":                       "cwd",
 		"tools: [":                     "yaml:",
@@ -69,16 +58,40 @@ func TestInvalidSettings(t *testing.T) {
 		"maxTurns: 0":                  "maxTurns",
 		"maxTurns: -1":                 "maxTurns",
 		"maxTurns: 1.5":                "maxTurns",
-		"model: test/unknown":          "test/unknown",
-		"model: test/missing":          "test/missing",
-		"tools: [write]":               "write",
-		"tools: [read]":                "read",
+	} {
+		t.Run(body, func(t *testing.T) {
+			_, err := workspace.Load(settingsDir(t, body))
+			if err == nil || !strings.Contains(err.Error(), "agent.yaml") || !strings.Contains(err.Error(), want) {
+				t.Fatalf("want agent.yaml error naming %q, got %v", want, err)
+			}
+		})
+	}
+}
+
+func TestChatConfigRejectsForbiddenOrUnavailableSettings(t *testing.T) {
+	g := genkit.Init(t.Context())
+	genkit.DefineModel(g, "test/default", &ai.ModelOptions{},
+		func(context.Context, *ai.ModelRequest, ai.ModelStreamCallback) (*ai.ModelResponse, error) {
+			t.Fatal("model called during setup")
+			return nil, nil
+		})
+	genkit.DefineTool(g, "write", "Write", func(*ai.ToolContext, string) (string, error) {
+		t.Fatal("forbidden tool called")
+		return "", nil
+	})
+	defaults := flows.AgentLoopConfig{Model: "test/default", Tools: []string{"read"}}
+	for body, want := range map[string]string{
+		"model: test/unknown": "test/unknown",
+		"model: test/missing": "test/missing",
+		"tools: [write]":      "write",
+		"tools: [read]":       "read",
 	} {
 		t.Run(body, func(t *testing.T) {
 			def, err := workspace.Load(settingsDir(t, body))
-			if err == nil {
-				_, err = def.ChatConfig(g, defaults, "test/missing")
+			if err != nil {
+				t.Fatal(err)
 			}
+			_, err = def.ChatConfig(g, defaults, "test/missing")
 			if err == nil || !strings.Contains(err.Error(), "agent.yaml") || !strings.Contains(err.Error(), want) {
 				t.Fatalf("want agent.yaml error naming %q, got %v", want, err)
 			}
